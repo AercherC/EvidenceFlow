@@ -19,7 +19,7 @@
   文档、新文档 gold 在 staging 上无法定位、两侧观测的题目集合不一致，或只观测了题集的一部分
   （``--limit`` 冒烟）。新 PDF 题集缺少人工 gold 时一律落在这里，而不是被当成通过或失败。
 
-``verify_quality_report`` 是 ``scripts/build_staging_index.py --activate`` 用的门禁：它再次核对
+``domain.index_quality.verify_quality_report`` 是 ``scripts/build_staging_index.py --activate`` 用的门禁：它再次核对
 报告里的两个身份与当前 lifecycle 指针完全一致，并要求 ``status == "passed"``、无 blocker、
 无报告中记录的 Context 丢失；单改 ``status`` 字段不能掩盖这些记录。
 """
@@ -29,15 +29,12 @@ from __future__ import annotations
 from typing import Literal
 
 from evidenceflow.domain.index_quality import (
-    REPORT_SCHEMA_VERSION,
     CaseChange,
     CaseCoverage,
     IndexQualityReport,
     IndexSide,
-    QualityGateResult,
     QualityStatus,
     SliceChange,
-    verify_quality_report,
 )
 from evidenceflow.eval.e2e.dataset import E2EDataset
 from evidenceflow.eval.e2e.diagnosis import CaseDiagnosis, E2EObservation, diagnose_dataset

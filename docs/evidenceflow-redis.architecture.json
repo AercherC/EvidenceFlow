@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "EvidenceFlow · Redis 问答并发协调",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [1120, 560]
+  },
+  "components": [
+    {
+      "id": "webui", "type": "backend", "label": "WebUI 进程", "sublabel": "POST /api/ask",
+      "pos": [44, 155], "size": [176, 72]
+    },
+    {
+      "id": "api", "type": "backend", "label": "HTTP API 进程", "sublabel": "POST /v1/ask",
+      "pos": [44, 388], "size": [176, 72]
+    },
+    {
+      "id": "executor", "type": "backend", "label": "AskExecutor", "sublabel": "各进程独立排队和占本地槽",
+      "pos": [418, 265], "size": [262, 86]
+    },
+    {
+      "id": "redis", "type": "database", "brand": "redis", "label": "Redis · 共享 ZSET",
+      "sublabel": "成员是随机 owner ID，分数是到期时间",
+      "pos": [418, 44], "size": [262, 86]
+    },
+    {
+      "id": "worker", "type": "backend", "label": "问答工作线程",
+      "sublabel": "检索、读取原文、生成整轮回答",
+      "pos": [835, 265], "size": [242, 86]
+    }
+  ],
+  "connections": [
+    { "id": "webui-admission", "from": "webui", "to": "executor", "label": "本地准入" },
+    { "id": "api-admission", "from": "api", "to": "executor", "label": "本地准入" },
+    { "id": "lease", "from": "executor", "to": "redis", "label": "申请、续租、归还", "variant": "emphasis" },
+    { "id": "run", "from": "executor", "to": "worker", "label": "拿到槽再开工", "variant": "emphasis" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "申请", "items": ["本地槽和全局槽共用排队时限", "Lua 原子完成清理过期、计数和占位"] },
+    { "dot": "emerald", "title": "持有", "items": ["每隔租期的三分之一续租", "线程完成后用 ZREM 归还本请求名额"] },
+    { "dot": "amber", "title": "回收", "items": ["进程退出后，过期租约可被下一次申请清理", "共享协调不可用时，新请求返回 503"] }
+  ]
+}

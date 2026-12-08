@@ -19,7 +19,7 @@ from evidenceflow.domain.chunk import (
     RerankedRetrievedChunk,
     RetrievedChunk,
 )
-from evidenceflow.domain.context import BuiltContext, ContextEntry, ContextEvidence
+from evidenceflow.domain.context import BuiltContext, ContextEntry, ContextEvidence, render_passage
 from evidenceflow.ingestion.tokenizer import TokenizerError, TokenizerProtocol
 
 
@@ -47,30 +47,13 @@ class ContextBuilder:
         """公开实际证据预算，供 Agent 判断是否需要寻找更紧凑的完整支持。"""
         return self._max_context_tokens
 
-    def _count_tokens(self, text: str) -> int:
-        """Count with the formal Tokenizer and verify that test doubles also honour the interface contract."""
+    def count_tokens(self, text: str) -> int:
+        """使用与检索一致的分词器计数，作为模型请求预算的代理量。"""
 
         token_ids = self._tokenizer.encode(text)
         if not isinstance(token_ids, list) or not all(type(item) is int for item in token_ids):
             raise TokenizerError("Tokenizer encode returned invalid token IDs")
         return len(token_ids)
-
-    @staticmethod
-    def _render_entry(source_label: str, chunk: DocumentChunk) -> str:
-        """Render the label, source header, and unmodified full body using a stable template."""
-
-        lines = [source_label, f"File: {chunk.file_name}"]
-        if chunk.page_start is not None:
-            # The DocumentChunk model already guarantees a complete page range; a single page
-            # avoids the redundant 12-12.
-            page_range = (
-                str(chunk.page_start)
-                if chunk.page_start == chunk.page_end
-                else f"{chunk.page_start}-{chunk.page_end}"
-            )
-            lines.append(f"Pages: {page_range}")
-        lines.extend(["Content:", chunk.content])
-        return "\n".join(lines)
 
     @staticmethod
     def _source_reference(source_label: str, chunk: DocumentChunk) -> SourceReference:
@@ -150,22 +133,27 @@ class ContextBuilder:
             # The label follows the number of actually included entries, so skipped candidates
             # leave no gaps.
             source_label = f"[S{len(entries) + 1}]"
-            rendered_entry = self._render_entry(source_label, item.chunk)
+            source = self._source_reference(source_label, item.chunk)
+            rendered_entry = render_passage(source, item.chunk.content)
             prospective_text = self._ENTRY_SEPARATOR.join([*rendered_entries, rendered_entry])
             # Re-encode the whole prospective Context so separators between entries and token
             # boundaries also count against the budget.
-            prospective_tokens = self._count_tokens(prospective_text)
+            prospective_tokens = self.count_tokens(prospective_text)
             if prospective_tokens > budget:
                 continue
 
+            heading = item.chunk.metadata.get("heading_path")
             entries.append(
                 ContextEntry(
                     source_label=source_label,
                     retrieval_rank=item.retrieval_rank,
                     chunk_id=item.chunk.chunk_id,
                     content=item.chunk.content,
-                    source_reference=self._source_reference(source_label, item.chunk),
-                    token_count=self._count_tokens(rendered_entry),
+                    heading_path=heading if isinstance(heading, str) else None,
+                    table_id=item.chunk.metadata.get("table_id"),
+                    table_ambiguous_rows=tuple(item.chunk.metadata.get("table_ambiguous_rows", ())),
+                    source_reference=source,
+                    token_count=self.count_tokens(rendered_entry),
                     origin=item.origin,
                     search_index=item.search_index,
                 )

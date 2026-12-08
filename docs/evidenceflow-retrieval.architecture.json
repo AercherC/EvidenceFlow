@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "EvidenceFlow 知识库与 Agent 取证",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [1240, 594],
+    "views": [
+      {"id": "ingestion", "label": "入库与发布", "focus": ["pdf", "parse", "build", "publish", "milvus"]},
+      {"id": "evidence", "label": "问答与回读", "focus": ["webui", "agent", "retrieve", "answer", "milvus", "wiki", "session"]}
+    ]
+  },
+  "components": [
+    {"id": "pdf", "type": "external", "label": "论文 PDF", "sublabel": "批量导入或 WebUI 上传", "pos": [46, 60], "size": [205, 77]},
+    {"id": "parse", "type": "backend", "label": "结构解析与切块", "sublabel": "PyMuPDF · 章节 / 表格 / 页码", "pos": [358, 60], "size": [205, 77]},
+    {"id": "build", "type": "backend", "label": "生成向量与候选库", "sublabel": "BGE-M3 · STAGING", "pos": [670, 60], "size": [205, 77]},
+    {"id": "publish", "type": "backend", "label": "核验与切换指针", "sublabel": "生命周期 · active / previous", "pos": [982, 60], "size": [205, 77]},
+    {"id": "session", "type": "database", "label": "会话检查点", "sublabel": "LangGraph · SQLite", "pos": [46, 255], "size": [205, 77]},
+    {"id": "wiki", "type": "database", "label": "Wiki 证据目录", "sublabel": "发布版本 · 原文锚点", "pos": [358, 255], "size": [205, 77]},
+    {"id": "milvus", "type": "database", "label": "Milvus", "sublabel": "向量 / BM25 / 正文 / 定位信息", "pos": [670, 255], "size": [205, 77]},
+    {"id": "webui", "type": "frontend", "label": "EvidenceFlow WebUI", "sublabel": "提问 · 阅读原文 · SSE", "pos": [46, 451], "size": [205, 77]},
+    {"id": "agent", "type": "backend", "label": "Agent", "sublabel": "规划来源与驱动取证循环", "pos": [358, 451], "size": [205, 77]},
+    {"id": "retrieve", "type": "backend", "label": "召回与重排", "sublabel": "题项分支 · BGE-Reranker", "pos": [670, 451], "size": [205, 77]},
+    {"id": "answer", "type": "backend", "label": "Context 与生成", "sublabel": "预算装包 · 查表 · 引用校验", "pos": [982, 451], "size": [205, 77]}
+  ],
+  "connections": [
+    {"from": "pdf", "to": "parse", "label": "保留物理页", "variant": "emphasis"},
+    {"from": "parse", "to": "build", "label": "结构化块", "variant": "emphasis"},
+    {"from": "build", "to": "publish", "label": "核验候选"},
+    {"from": "build", "to": "milvus", "label": "写入候选集合", "fromSide": "bottom", "toSide": "top", "labelDy": 24},
+    {"from": "publish", "to": "milvus", "label": "指向已发布集合", "variant": "dashed", "fromSide": "bottom", "toSide": "right"},
+    {"from": "milvus", "to": "wiki", "label": "原文摘录", "variant": "dashed"},
+    {"from": "agent", "to": "wiki", "label": "自主策略定位", "variant": "dashed", "fromSide": "top", "toSide": "bottom"},
+    {"from": "webui", "to": "session", "label": "读写核验过的证据身份", "fromSide": "top", "toSide": "bottom"},
+    {"from": "webui", "to": "agent", "label": "本轮问题", "variant": "emphasis"},
+    {"from": "agent", "to": "retrieve", "label": "搜索 / 邻读", "variant": "emphasis"},
+    {"from": "retrieve", "to": "milvus", "label": "按范围查询与回读", "fromSide": "top", "toSide": "bottom"},
+    {"from": "retrieve", "to": "answer", "label": "Top K 证据", "variant": "emphasis"}
+  ],
+  "cards": [
+    {"dot": "cyan", "title": "入库身份", "items": ["候选集合写成功后核验。请求按已发布指针绑定一份只读快照。"]},
+    {"dot": "emerald", "title": "原文取证", "items": ["Wiki 提供定位线索。邻块、章节与引用从同一 Milvus 快照回读。"]},
+    {"dot": "violet", "title": "生成与会话", "items": ["Context 包含当前允许的原文块。会话信息用于承接用户目标及重新定位证据。"]}
+  ]
+}

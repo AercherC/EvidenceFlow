@@ -1,6 +1,7 @@
 /* 聊天工作台的会话状态、请求生命周期和证据联动。 */
+import { createAnswerPlayback } from "./answer-playback.js";
 import { initLibrary } from "./library.js";
-import { BUDGET_LABELS, budgetValue, initAgentSettings } from "./settings.js";
+import { BUDGET_LABELS, budgetValue, initAgentSettings, workbenchPreferences } from "./settings.js";
 import {
   action, askStream, byId, duration, element, emptyState, formatCount, icon,
   json, pageRange, passageCard, postJSON, renderMarkdown, request,
@@ -23,9 +24,23 @@ let evidenceTab = "citations";
 let evidenceOpen = true;
 let drawer = null;
 let running = null;
+let modelCatalog = null;
 let citation = null;
 let dialogAction = null;
 let toastTimer;
+// 答文预览只在当前页面内保存，刷新时从运行中的 SSE 任务重新取得。
+const answerPreviews = new WeakMap();
+
+function showAnswerPreview(owner, turn, text) {
+  answerPreviews.set(turn, text);
+  if (thread !== owner) return;
+  const container = byId("turn-" + turn.id)?.querySelector(".answer-preview");
+  if (!container) return;
+  const nearBottom = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 30;
+  container.querySelector(".answer-preview-text").textContent = text;
+  container.hidden = !text;
+  if (nearBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
+}
 
 function newThread() {
   return { id: crypto.randomUUID(), title: "", turns: [], updated: Date.now(), evidence: null, draft: "" };
@@ -51,12 +66,14 @@ function readHistory() {
         continue;
       }
       if (data?.id !== key.slice(THREAD_KEY.length) || !Array.isArray(data.turns)) continue;
-      // 刷新时，未收到终态的旧 SSE 不再显示为运行中。
+      data.settings = workbenchPreferences(data.settings);
+      if (data.pendingFollowUp) data.pendingFollowUp.settings = workbenchPreferences(data.pendingFollowUp.settings);
+      // 有任务编号的回合可以重新订阅；尚未获得编号的旧请求需要重新发送。
       for (const turn of data.turns) {
         turn.steps = turn.result?.steps ?? [];
-        turn.result ??= interrupted(turn.steps, "页面已重新打开，本轮连接已中断。");
-        turn.evidenceActions = turn.evidenceActions?.map((row) =>
-          row.phase === "started" ? { ...row, phase: "interrupted" } : row);
+        if (!turn.result && !turn.runId) {
+          turn.result = interrupted(turn.steps, "页面已重新打开，本轮连接已中断。");
+        }
       }
       saved.push({ ...data, draft: "" });
     }
@@ -214,9 +231,57 @@ async function copyText(text) {
 }
 
 function runSummary(turn) {
-  if (!turn.result) return "正在取证";
-  const { searches, sources } = turn.result;
-  return (searches ?? 0) + " 轮 · " + sources.length + " 条引文";
+  if (!turn.result) return "执行中";
+  const { status, searches, sources } = turn.result;
+  if (status === "failed") return "处理失败";
+  if (status === "cancelled") return "已停止";
+  return (searches ?? 0) + " 轮检索 · " + sources.length + " 条引文";
+}
+
+function updateRunPanel(panel, turn) {
+  // 进度帧只更新当前回合的面板，保留用户的展开状态和聊天区焦点。
+  const steps = turn.result?.steps ?? turn.steps ?? [];
+  const summary = panel.querySelector(".run-progress-status");
+  const status = runSummary(turn);
+  if (summary.textContent !== status) summary.textContent = status;
+  const content = panel.querySelector(".run-progress-steps");
+  if (!steps.length) {
+    content.replaceChildren(element("p", "timeline-detail", turn.result ? "本轮没有执行步骤。" : "等待执行…"));
+    return;
+  }
+  const markers = { completed: ["check", "完成"], started: ["route", "进行中"], interrupted: ["close", "中断"] };
+  const list = element("ol", "timeline");
+  for (const step of steps) {
+    const row = element("li");
+    const [glyph, status] = markers[step.phase];
+    const mark = element("span", "timeline-mark " + step.phase);
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", status);
+    mark.append(icon(glyph));
+    const text = element("div");
+    text.append(element("strong", "timeline-title", step.title));
+    if (step.detail) text.append(element("small", "timeline-detail", step.detail));
+    row.append(mark, text, element("span", "timeline-time", duration(step.duration_ms)));
+    list.append(row);
+  }
+  content.replaceChildren(list);
+}
+
+function renderRunPanel(turn) {
+  // 每条回复都有自己的流程；右侧明细继续提供搜索词、引文和原文。
+  const panel = element("details", "run-progress");
+  panel.open = turn.progressOpen ?? true;
+  panel.addEventListener("toggle", () => { turn.progressOpen = panel.open; });
+  const summary = element("summary");
+  const status = element("small", "run-progress-status");
+  status.setAttribute("role", "status");
+  summary.append(element("strong", "", "检索过程"), status);
+  panel.append(summary, element("div", "run-progress-steps"));
+  if (!turn.result || turn.result.trace || turn.result.settings) {
+    panel.append(action("查看取证明细", "route", "quiet-button", () => selectEvidence(turn, "trace")));
+  }
+  updateRunPanel(panel, turn);
+  return panel;
 }
 
 function renderTurn(turn) {
@@ -231,17 +296,25 @@ function renderTurn(turn) {
   const body = element("div", "message-body");
   const label = element("header", "assistant-label");
   label.append(element("strong", "", "EvidenceFlow"));
+  if (result?.model_options) label.append(element("small", "", result.model_options.model));
 
-  const statusLabels = { insufficient_context: "证据不足", failed: "处理失败", cancelled: "已停止" };
-  const statusText = result ? statusLabels[result.status] : "检索中";
+  const statusLabels = { insufficient_context: result?.clarification_required ? "需要澄清" : "证据不足",
+    failed: "处理失败", cancelled: "已停止" };
+  // 旧会话和普通自由回答没有逐项检查结果，不推断它们是否答全。
+  const details = [];
+  if (result?.missing_parts?.length) details.push(`第 ${result.missing_parts.join("、")} 项证据不足`);
+  if (result?.unverified_parts?.length) details.push(`第 ${result.unverified_parts.join("、")} 项未完成核验`);
+  let statusText = result && statusLabels[result.status];
+  if (result?.status === "answered" && details.length) statusText = ["部分回答", ...details].join(" · ");
+  else if (result?.unverified_parts?.length) statusText = details.join(" · ");
   if (statusText) label.append(element("span", result ? "pill warning" : "pill", statusText));
   body.append(label);
+  if (result?.termination_reason === "tool_stalled") {
+    body.append(element("p", "inline-note", "同一工具连续三次返回相同结果，已暂停取证。可以补充线索后继续提问。"));
+  }
 
-  if (!result || result.trace || result.settings) {
-    const traceButton = action("取证记录", "route", "run-summary", () => selectEvidence(turn, "trace"));
-    traceButton.append(element("small", "", runSummary(turn)), icon("chevron-right"));
-    if (!result) traceButton.querySelector("small").setAttribute("role", "status");
-    body.append(traceButton);
+  if (!result || result.steps?.length || result.trace || result.settings) {
+    body.append(renderRunPanel(turn));
   }
   const actions = element("div", "message-actions");
   if (result?.answer) {
@@ -256,6 +329,12 @@ function renderTurn(turn) {
     const retry = action("重新提问", "refresh", "quiet-button", () => submit(turn.query, turn));
     retry.disabled = running !== null;
     actions.append(retry);
+  } else {
+    const preview = answerPreviews.get(turn) ?? "";
+    const container = element("div", "answer-preview");
+    container.hidden = !preview;
+    container.append(element("small", "inline-note", "生成中 · 答文预览"), element("p", "answer-preview-text", preview));
+    body.append(container);
   }
   if (actions.childElementCount) body.append(actions);
   reply.append(avatar, body);
@@ -265,22 +344,45 @@ function renderTurn(turn) {
 
 function showComposer() {
   const here = running?.thread === thread;
+  const queued = here && running.followUp;
+  if (modelCatalog) showComposerModel(queued);
   const scope = thread.draftScope;
   const clearScope = byId("clear-document-scope");
   clearScope.hidden = !scope;
   byId("document-scope-label").textContent = scope ? "仅检索 " + scope.file_name : "";
   if (scope) clearScope.setAttribute("aria-label", "取消文档范围 " + scope.file_name);
-  byId("send-question").hidden = here;
-  byId("send-question").disabled = running !== null || !question.value.trim();
+  question.readOnly = Boolean(queued);
+  clearScope.disabled = Boolean(queued);
+  byId("send-label").textContent = here ? "排队发送" : "发送";
+  byId("send-question").disabled = Boolean(queued || (running && (!here || running.stopping))) || !question.value.trim();
   byId("stop-question").hidden = !here;
   byId("stop-question").disabled = !here || !running.id || running.stopping;
   byId("stop-label").textContent = here && running.stopping ? "正在停止…" : "停止";
   const status = byId("composer-status");
-  status.textContent = running && !here ? "另一对话正在检索" : "";
+  status.textContent = queued ? "续问已排队，本轮结束后发送" : running && !here ? "另一对话正在检索" : "";
   status.hidden = !status.textContent;
-  byId("force-search").disabled = Boolean(running);
+  byId("force-search").disabled = Boolean(queued || (running && !here));
   byId("fresh-search-control").hidden = thread.settings?.reuse_evidence === false;
   byId("delete-thread").disabled = here;
+}
+
+function showComposerModel(queued) {
+  // 模型和强度属于待提交的消息，运行中的模型请求保持提交时的配置。
+  const model = byId("composer-model");
+  const thinking = byId("composer-thinking");
+  const selection = thread.modelOptions;
+  const active = modelCatalog.models.find((item) => item.id === selection?.model) ??
+    modelCatalog.models.find((item) => item.id === modelCatalog.default);
+  model.value = active.id;
+  if (thinking.dataset.model !== active.id) {
+    thinking.dataset.model = active.id;
+    const labels = { off: "关", low: "低", medium: "中", high: "高" };
+    thinking.replaceChildren(new Option("思考 · 默认", ""), ...Object.keys(active.thinking).map((level) =>
+      new Option("思考 · " + labels[level], level)));
+  }
+  thinking.value = Object.hasOwn(active.thinking, selection?.thinking) ? selection.thinking : "";
+  thinking.disabled = Boolean(queued) || Object.keys(active.thinking).length === 0;
+  model.disabled = Boolean(queued);
 }
 
 function showChat({ toEnd = false } = {}) {
@@ -441,7 +543,9 @@ function showTrace(turn) {
     mark.append(icon(markers[step.phase][0]));
     const text = element("div");
     const titles = {
-      search: step.index > 1 ? "定向补搜" : "首轮检索", open: "阅读原文",
+      search: step.index > 1 ? "定向补搜" : "首轮检索",
+      open: step.table_number ? "回读表 " + step.table_number + " 原文" :
+        step.page ? "回读第 " + step.page + " 页" : step.heading_path ? "回读章节" : "阅读原文",
       reuse: "复用会话证据", context: "用于回答的原文",
     };
     text.append(element("strong", "timeline-title", titles[step.kind]));
@@ -449,9 +553,13 @@ function showTrace(turn) {
     if (step.kind === "search") {
       const scope = step.file_name ?? (step.document_id ? "指定文档" : "当前文档库");
       const outcome = step.hit_count == null ? "" : " · 命中 " + step.hit_count + " 块 · 新增 " + step.passages.length + " 块";
-      text.append(element("small", "timeline-detail", scope + outcome));
+      const basis = step.scope_chunk_id ? " · 按实体定义选文" : "";
+      text.append(element("small", "timeline-detail", scope + basis + outcome));
     }
     if (step.anchor) text.append(element("small", "timeline-detail", step.anchor.file_name + " · " + pageRange(step.anchor)));
+    if (step.heading_path) {
+      text.append(element("small", "timeline-detail", step.heading_path + " · 新增 " + step.new_count + " 段"));
+    }
     if (step.kind === "reuse" && result?.searches === 0) text.append(element("small", "timeline-detail", "本轮检索 0 次"));
     if (step.kind === "context") text.append(element("small", "timeline-detail", step.tokens + " token · 未纳入 " + step.skipped + " 块"));
     if (step.branches?.length) {
@@ -506,62 +614,105 @@ function setEvidenceTab(tab) {
   showEvidence();
 }
 
-async function submit(text, retry) {
+function submit(text, retry) {
   const query = text.trim();
-  if (!query || running) return;
+  if (!query || (running && (running.thread !== thread || running.followUp || running.stopping || retry))) return;
   // 在发送时固定文档身份，重试同一轮时沿用该范围。
   const turn = retry ?? { id: crypto.randomUUID(), query, documentId: thread.draftScope?.document_id };
+  const modelOptions = modelCatalog ? {
+    model: byId("composer-model").value, thinking: byId("composer-thinking").value || undefined,
+  } : undefined;
+  const task = { turn, retry, settings: thread.settings, modelOptions, forceSearch: byId("force-search").checked };
+  byId("force-search").checked = false;
+  if (running) {
+    // 等已有 SSE 交付结果和会话提交，再用新的请求边界执行续问。
+    running.followUp = task;
+    thread.pendingFollowUp = task;
+    thread.draft = question.value;
+    persist(thread);
+    showComposer();
+    return;
+  }
+  return runTurn(thread, task);
+}
+
+async function runTurn(owner, { turn, retry, settings, modelOptions, forceSearch, resume = false }) {
   turn.steps = [];
   turn.evidenceActions = [];
   turn.result = null;
+  if (retry && !resume) turn.progressOpen = true;
   if (!retry) {
-    thread.turns.push(turn);
-    question.value = "";
-    thread.draft = "";
-    thread.draftScope = null;
+    owner.turns.push(turn);
+    if (thread === owner) question.value = "";
+    owner.draft = "";
+    owner.draftScope = null;
   }
-  thread.updated = Date.now();
-  threads = [thread, ...threads.filter((item) => item !== thread)];
-  thread.evidence = { turnId: turn.id };
-  evidenceTab = "trace";
-  const run = { turn, thread, id: null, stopping: false };
+  owner.updated = Date.now();
+  threads = [owner, ...threads.filter((item) => item !== owner)];
+  owner.evidence = { turnId: turn.id };
+  if (thread === owner) evidenceTab = "trace";
+  if (!resume) delete turn.runId;
+  const run = { thread: owner, id: resume ? turn.runId : null, stopping: false,
+    playback: createAnswerPlayback((text) => showAnswerPreview(owner, turn, text)),
+    followUp: resume ? (owner.pendingFollowUp ?? null) : null };
   running = run;
-  persist(thread);
+  persist(owner);
   showHistory();
-  showChat({ toEnd: !retry });
+  showChat({ toEnd: !retry && thread === owner });
   showEvidence();
   try {
-    const payload = { query, thread_id: run.thread.id, turn_id: turn.id,
-      document_id: turn.documentId, settings: run.thread.settings,
-      force_search: byId("force-search").checked };
-    byId("force-search").checked = false;
-    turn.result = await askStream(payload, (type, data) => {
+    const payload = { query: turn.query, thread_id: owner.id, turn_id: turn.id,
+      document_id: turn.documentId, settings, model_options: modelOptions, force_search: forceSearch };
+    const result = await askStream(payload, (type, data) => {
       if (type === "start") {
         run.id = data.run_id;
+        turn.runId = run.id;
+        persist(owner);
         showComposer();
       } else if (type === "progress") {
         turn.steps = data;
+        if (thread === run.thread) {
+          const panel = byId("turn-" + turn.id)?.querySelector(".run-progress");
+          if (panel) {
+            const nearBottom = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 30;
+            updateRunPanel(panel, turn);
+            if (nearBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
+          }
+        }
       } else if (type === "evidence") {
         turn.evidenceActions = data;
-        if (thread === run.thread) {
-          const caption = byId("turn-" + turn.id)?.querySelector(".run-summary small");
-          if (caption) caption.textContent = runSummary(turn);
-          if (currentEvidence() === turn && evidenceTab === "trace") showEvidence();
-        }
+        if (thread === run.thread && currentEvidence() === turn && evidenceTab === "trace") showEvidence();
+      } else if (type === "answer_preview" && !run.stopping) {
+        run.playback.push(data.text);
       }
-    });
+    }, run.id);
+    if (result.answer && !run.stopping && thread === owner) {
+      const preview = result.answer.replace(/\s*\[S\d+(?:\s*,\s*S\d+)*\]/g, "").replace(/^#{1,6} +/gm, "");
+      await run.playback.finish(preview);
+    }
+    turn.result = result;
   } catch (error) {
     turn.result = interrupted(turn.steps, error.message);
     turn.evidenceActions = turn.evidenceActions.map((row) =>
       row.phase === "started" ? { ...row, phase: "interrupted" } : row);
   } finally {
+    run.playback.dispose();
+    answerPreviews.delete(turn);
     turn.steps = turn.result.steps;
     if (turn.result.evidence_actions) delete turn.evidenceActions;
     running = null;
-    persist(run.thread);
+    delete owner.pendingFollowUp;
+    if (run.followUp && (run.stopping || ["cancelled", "failed"].includes(turn.result.status))) {
+      owner.draft = run.followUp.turn.query;
+      if (thread === owner) question.value = owner.draft;
+    }
+    persist(owner);
     const nearBottom = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 30;
     showChat({ toEnd: nearBottom && !retry && thread === run.thread });
     showEvidence();
+  }
+  if (run.followUp && !run.stopping && !["cancelled", "failed"].includes(turn.result.status)) {
+    return runTurn(owner, run.followUp);
   }
 }
 
@@ -569,6 +720,7 @@ async function stopRun() {
   const run = running;
   if (!run?.id || run.stopping) return;
   run.stopping = true;
+  run.playback.skip();
   showComposer();
   try {
     await request("/api/runs/" + run.id + "/stop", { method: "POST" });
@@ -581,6 +733,7 @@ async function stopRun() {
 
 function suggest(query, scope = null) {
   showView("chat");
+  if (running?.thread === thread && running.followUp) return;
   question.value = query;
   thread.draftScope = scope;
   showComposer();
@@ -676,6 +829,23 @@ for (const media of [medium, phone]) media.addEventListener("change", () => { dr
 byId("tab-citations").addEventListener("click", () => setEvidenceTab("citations"));
 byId("tab-trace").addEventListener("click", () => setEvidenceTab("trace"));
 byId("stop-question").addEventListener("click", stopRun);
+byId("composer-model").addEventListener("change", () => {
+  thread.modelOptions = { model: byId("composer-model").value };
+  persist(thread);
+  showComposer();
+});
+byId("composer-thinking").addEventListener("change", () => {
+  thread.modelOptions = { model: byId("composer-model").value, thinking: byId("composer-thinking").value };
+  persist(thread);
+  showComposer();
+});
+json("/api/agent/models").then((catalog) => {
+  if (!catalog.models.some((item) => item.id === catalog.default)) return;
+  modelCatalog = catalog;
+  byId("composer-model").replaceChildren(...catalog.models.map((item) => new Option(item.id, item.id)));
+  byId("composer-models").hidden = false;
+  showComposer();
+}).catch(() => { /* 工作台可继续使用服务默认模型。 */ });
 byId("clear-document-scope").addEventListener("click", () => {
   thread.draftScope = null;
   showComposer();
@@ -741,3 +911,7 @@ document.addEventListener("click", (event) => {
 
 openThread(thread);
 library.load();
+// 每个页面同一时间恢复一条曾订阅的任务，其他对话仍可正常浏览。
+const pendingOwner = [thread, ...threads.filter((item) => item !== thread)]
+  .find((item) => !item.turns.at(-1)?.result && item.turns.at(-1)?.runId);
+if (pendingOwner) runTurn(pendingOwner, { turn: pendingOwner.turns.at(-1), retry: true, resume: true });

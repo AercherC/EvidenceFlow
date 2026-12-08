@@ -1,26 +1,19 @@
-"""Read-only evidence navigation over one already-loaded index snapshot.
-
-Given a ``chunk_id`` that exists in the snapshot, the navigator returns that Chunk together with a
-small number of Chunks at adjacent ``chunk_index`` values of the *same* ``document_id``. It reads
-only the in-memory snapshot it was built with: it opens no database, loads no model, calls no
-network and makes no decision for an Agent. Every result carries the index identity it came from,
-and a missing ``chunk_id`` fails loudly instead of falling back to another document or index.
-
-``runtime.build_evidence_navigator`` exposes it directly, and ``evidenceflow.agent.tools`` binds it
-with the existing retriever over the same snapshot for the production evidence Agent.
-"""
+"""同版本的证据导航约束，供内存索引与远端集合共用。"""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 
 from evidenceflow.domain.chunk import DocumentChunk
-from evidenceflow.domain.evidence import EvidenceIndexIdentity, EvidenceNeighborhood, IndexedDocument
+from evidenceflow.domain.evidence import EvidenceIndexIdentity, EvidenceNeighborhood, IndexedDocument, IndexedSection, SourceCatalogText
 
 # A neighbourhood is deliberately small: the anchor plus at most three neighbours on each side.
 MAX_NEIGHBOR_RADIUS = 3
 _CAPTION_START = re.compile(r"^(?:fig\.?|figure|table)\s+(?:\d+|[IVX]+)\b", re.IGNORECASE)
+_TABLE_TITLE = re.compile(r"^\s*(?:table|tab\.|表)\s*(\d+)\s*(?:[:.：]|$)", re.I | re.M)
 
 
 class EvidenceNavigationError(RuntimeError):
@@ -28,7 +21,7 @@ class EvidenceNavigationError(RuntimeError):
 
 
 class UnknownChunkError(EvidenceNavigationError):
-    """The requested ``chunk_id`` is not part of this index snapshot."""
+    """请求的文档或块不在当前索引快照中。"""
 
 
 def _validate_radius(value: int, *, name: str) -> int:
@@ -43,46 +36,23 @@ def _validate_radius(value: int, *, name: str) -> int:
     return value
 
 
-class EvidenceNavigator:
-    """Answer "what is next to this Chunk?" from one frozen, read-only index snapshot."""
+def _validate_chunk_id(chunk_id: str) -> None:
+    """导航查询必须使用有效主键，空值不会发到存储后端。"""
+    if not isinstance(chunk_id, str) or not chunk_id.strip():
+        raise ValueError("chunk_id must not be empty")
 
-    def __init__(
-        self,
-        chunks: Sequence[DocumentChunk],
-        identity: EvidenceIndexIdentity,
-    ) -> None:
-        """Index the snapshot by chunk ID and by (document_id, chunk_index).
 
-        The snapshot must already describe one index: duplicate chunk IDs, or two Chunks claiming
-        the same position inside one document, make navigation ambiguous and are rejected here.
-        """
+class SnapshotNavigator(ABC):
+    """对同一只读版本提供块身份、文档顺序和相邻位置查询。"""
 
-        chunk_list = list(chunks)
-        by_id: dict[str, DocumentChunk] = {}
-        by_document: dict[str, dict[int, DocumentChunk]] = {}
-        for chunk in chunk_list:
-            if not isinstance(chunk, DocumentChunk):
-                raise EvidenceNavigationError(
-                    f"snapshot contains {type(chunk).__name__}, expected DocumentChunk"
-                )
-            if chunk.chunk_id in by_id:
-                raise EvidenceNavigationError(f"duplicate chunk_id in snapshot: {chunk.chunk_id}")
-            positions = by_document.setdefault(chunk.document_id, {})
-            if chunk.chunk_index in positions:
-                raise EvidenceNavigationError(
-                    "duplicate chunk_index in snapshot: "
-                    f"{chunk.document_id}#{chunk.chunk_index}"
-                )
-            by_id[chunk.chunk_id] = chunk
-            positions[chunk.chunk_index] = chunk
-        if len(chunk_list) != identity.chunk_count:
-            raise EvidenceNavigationError(
-                f"snapshot has {len(chunk_list)} chunks but identity declares "
-                f"{identity.chunk_count}"
-            )
-        self._by_id = by_id
-        self._by_document = by_document
+    def __init__(self, identity: EvidenceIndexIdentity, documents: Sequence[IndexedDocument]) -> None:
+        """绑定版本及文档目录，目录只在装配时排序。"""
         self._identity = identity
+        self._sections: dict[str, tuple[IndexedSection, ...]] = {}
+        self._documents = {
+            doc.document_id: doc.model_copy()
+            for doc in sorted(documents, key=lambda item: (item.file_name.casefold(), item.document_id))
+        }
 
     @property
     def identity(self) -> EvidenceIndexIdentity:
@@ -94,49 +64,85 @@ class EvidenceNavigator:
     def chunk_count(self) -> int:
         """Return the number of Chunks in the snapshot."""
 
-        return len(self._by_id)
+        return self._identity.chunk_count
 
+    @property
+    def document_count(self) -> int:
+        """返回当前版本的文档数，用于判断是否需要确认范围。"""
+        return len(self._documents)
+
+    def read_session(self) -> AbstractContextManager[None]:
+        """划定一次工具读的范围，内存快照无需保留额外状态。"""
+        return nullcontext()
+
+    @abstractmethod
     def chunk(self, chunk_id: str) -> DocumentChunk:
-        """Return one Chunk of this snapshot by identity, without navigation.
-
-        This is the identity probe used by callers that need to prove a retrieval result really came
-        from this snapshot: a chunk_id absent here raises ``UnknownChunkError`` rather than being
-        looked up in another index. The returned Chunk is a deep copy, so a caller cannot mutate the
-        snapshot through it.
-        """
-
-        if not isinstance(chunk_id, str) or not chunk_id.strip():
-            raise ValueError("chunk_id must not be empty")
-        chunk = self._by_id.get(chunk_id)
-        if chunk is None:
-            raise UnknownChunkError(
-                f"chunk_id {chunk_id!r} is not in index {self._identity.collection_name!r}"
-            )
-        return chunk.model_copy(deep=True)
+        """按主键读独立副本，缺失时抛出 UnknownChunkError。"""
 
     def list_documents(self) -> list[IndexedDocument]:
-        """按文件名列出当前快照的逻辑文档，保留同名来源的独立身份。"""
+        """按文件名列出文档目录，同名文件保留独立身份。"""
+        return [doc.model_copy() for doc in self._documents.values()]
 
-        documents = []
-        for document_id, positions in self._by_document.items():
-            chunks = positions.values()
-            first = positions[min(positions)]
-            documents.append(IndexedDocument(
-                document_id=document_id,
-                file_name=first.file_name,
-                chunk_count=len(positions),
-                page_start=min((chunk.page_start for chunk in chunks if chunk.page_start is not None), default=None),
-                page_end=max((chunk.page_end for chunk in chunks if chunk.page_end is not None), default=None),
-            ))
-        return sorted(documents, key=lambda doc: (doc.file_name.casefold(), doc.document_id))
+    def document(self, document_id: str) -> IndexedDocument:
+        """按索引身份读取目录记录，无需查询正文。"""
+        doc = self._documents.get(document_id)
+        if doc is None:
+            raise UnknownChunkError("document is not in the index snapshot")
+        return doc.model_copy()
 
+    @abstractmethod
     def document_chunk(self, document_id: str, offset: int) -> DocumentChunk:
-        """按文档内已索引片段的 0-based 顺序读取；跳过旧索引中的位置缺口。"""
+        """按文档内已索引片段的 0-based 顺序读取，跳过位置缺口。"""
 
-        positions = self._by_document.get(document_id)
-        if positions is None or not 0 <= offset < len(positions):
-            raise UnknownChunkError("document passage is not in the index snapshot")
-        return self.chunk(positions[sorted(positions)[offset]].chunk_id)
+    @abstractmethod
+    def document_page(self, document_id: str, page: int) -> tuple[DocumentChunk, ...]:
+        """读取一篇论文的指定物理页，包含与该页相交的原文块。"""
+
+    @abstractmethod
+    def _table_candidates(self, document_id: str) -> Sequence[DocumentChunk]:
+        """读取同篇论文中可能以表号开头的块。"""
+
+    def document_table(self, document_id: str, number: str) -> tuple[DocumentChunk, ...]:
+        """按表题定位结构化表块，旧索引以唯一表题所在的原文页补齐列头和表体。"""
+        captions = [chunk for chunk in self._table_candidates(document_id)
+                    if (title := _TABLE_TITLE.match(chunk.content)) and title[1] == number]
+        table_ids = {chunk.metadata.get("table_id") for chunk in captions}
+        if len(table_ids) == 1 and None not in table_ids:
+            return tuple(sorted(captions, key=lambda chunk: chunk.chunk_index))
+        pages = {chunk.page_start for chunk in captions}
+        if len(pages) != 1 or None in pages:
+            return ()
+        page, = pages
+        chunks = self.document_page(document_id, page)
+        # 旧索引同页多表且没有结构归属时，整页不能当作单张表的证据。
+        if any((title := _TABLE_TITLE.match(chunk.content)) and title[1] != number for chunk in chunks):
+            return ()
+        return chunks
+
+    @abstractmethod
+    def _positions(self, document_id: str, start: int, end: int) -> dict[int, DocumentChunk]:
+        """查询同文档内闭区间，键为原始 chunk_index。"""
+
+    def list_sections(self, document_id: str) -> tuple[IndexedSection, ...]:
+        """按文档原序返回连续章节的首块；同名但不连续的章节保持独立。"""
+        self.document(document_id)
+        if document_id in self._sections:
+            return self._sections[document_id]
+        sections = []
+        previous_heading, previous_index = None, -2
+        for chunk_id, index, heading in sorted(self._section_rows(document_id), key=lambda row: row[1]):
+            if isinstance(heading, str) and heading and (heading != previous_heading or index != previous_index + 1):
+                sections.append(IndexedSection(chunk_id=chunk_id, document_id=document_id,
+                                               heading_path=heading, chunk_index=index, end_index=index))
+            elif isinstance(heading, str) and heading:
+                sections[-1] = sections[-1].model_copy(update={"end_index": index})
+            previous_heading, previous_index = heading, index
+        self._sections[document_id] = tuple(sections)
+        return self._sections[document_id]
+
+    @abstractmethod
+    def _section_rows(self, document_id: str) -> Sequence[tuple[str, int, str | None]]:
+        """只读取单篇目录所需字段，不载入整库正文和向量。"""
 
     def neighborhood(
         self,
@@ -153,26 +159,21 @@ class EvidenceNavigator:
         cross-index fallback.
         """
 
-        if not isinstance(chunk_id, str) or not chunk_id.strip():
-            raise ValueError("chunk_id must not be empty")
         before = _validate_radius(before, name="before")
         after = _validate_radius(after, name="after")
-        anchor = self._by_id.get(chunk_id)
-        if anchor is None:
-            raise UnknownChunkError(
-                f"chunk_id {chunk_id!r} is not in index {self._identity.collection_name!r}"
-            )
+        anchor = self.chunk(chunk_id)
         return self._neighbourhood(anchor, before=before, after=after)
 
     def previous_page_continuation(self, chunk_id: str) -> DocumentChunk | None:
         """为以英文小写词起头的正文查找前页同章节，最多越过一条插入图表题注。"""
-        near = self.neighborhood(chunk_id, before=2, after=0)
-        anchor = near.anchor
+        anchor = self.chunk(chunk_id)
         heading = anchor.metadata.get("heading_path")
         page = anchor.page_start
         text = anchor.content.lstrip()
         if not heading or page is None or page <= 1 or not re.match(r"[a-z]{2,}\b", text) or _CAPTION_START.match(text):
             return None
+        # 只有可能跨页接续的锚点才需要查询邻块。
+        near = self._neighbourhood(anchor, before=2, after=0)
         for previous in reversed(near.previous):
             if previous.metadata.get("heading_path") != heading:
                 return None
@@ -183,6 +184,27 @@ class EvidenceNavigator:
                 return previous
             return None
         return None
+
+    def section(self, chunk_id: str) -> tuple[DocumentChunk, ...]:
+        """按原始顺序返回同标题的连续块，遇到边界或索引缺口即停止。"""
+        anchor = self.chunk(chunk_id)
+        heading = anchor.metadata.get("heading_path")
+        if not isinstance(heading, str) or not heading:
+            return ()
+        section = next((item for item in self.list_sections(anchor.document_id)
+                        if item.chunk_index <= anchor.chunk_index <= item.end_index), None)
+        if section is None:
+            return ()
+        chunks = []
+        for start in range(section.chunk_index, section.end_index + 1, 256):
+            end = min(section.end_index, start + 255)
+            positions = self._positions(anchor.document_id, start, end)
+            for index in range(start, end + 1):
+                chunk = positions.get(index)
+                if chunk is None or chunk.metadata.get("heading_path") != heading:
+                    raise EvidenceNavigationError("章节目录与当前快照正文不一致")
+                chunks.append(chunk.model_copy(deep=True))
+        return tuple(chunks)
 
     def _neighbourhood(
         self,
@@ -195,7 +217,9 @@ class EvidenceNavigator:
 
         # Neighbours are looked up only in the anchor's own document table, so another document that
         # happens to use the same chunk_index values can never appear here.
-        positions = self._by_document[anchor.document_id]
+        positions = self._positions(
+            anchor.document_id, max(0, anchor.chunk_index - before), anchor.chunk_index + after,
+        ) if before or after else {}
         previous: list[DocumentChunk] = []
         for offset in range(1, before + 1):
             neighbor = positions.get(anchor.chunk_index - offset)
@@ -223,10 +247,103 @@ class EvidenceNavigator:
             if chunk.page_end is not None
         ]
         return EvidenceNeighborhood(
-            anchor=anchor.model_copy(deep=True),
+            anchor=anchor,
             previous=tuple(chunk.model_copy(deep=True) for chunk in previous),
             following=tuple(chunk.model_copy(deep=True) for chunk in following),
             identity=self._identity,
             page_start=min(page_starts) if page_starts else None,
             page_end=max(page_ends) if page_ends else None,
         )
+
+
+class EvidenceNavigator(SnapshotNavigator):
+    """从已装载的离线快照读取正文和相邻块。"""
+
+    def __init__(
+        self, chunks: Sequence[DocumentChunk], identity: EvidenceIndexIdentity, *,
+        source_names: Mapping[str, SourceCatalogText] | None = None,
+    ) -> None:
+        """核对快照块身份。发布清单登记的名称优先于块内名称。"""
+        self._by_id: dict[str, DocumentChunk] = {}
+        self._by_document: dict[str, dict[int, DocumentChunk]] = {}
+        for chunk in chunks:
+            if not isinstance(chunk, DocumentChunk):
+                raise EvidenceNavigationError(
+                    f"snapshot contains {type(chunk).__name__}, expected DocumentChunk"
+                )
+            if chunk.chunk_id in self._by_id:
+                raise EvidenceNavigationError(f"duplicate chunk_id in snapshot: {chunk.chunk_id}")
+            positions = self._by_document.setdefault(chunk.document_id, {})
+            if chunk.chunk_index in positions:
+                raise EvidenceNavigationError(
+                    f"duplicate chunk_index in snapshot: {chunk.document_id}#{chunk.chunk_index}"
+                )
+            self._by_id[chunk.chunk_id] = chunk
+            positions[chunk.chunk_index] = chunk
+        if len(self._by_id) != identity.chunk_count:
+            raise EvidenceNavigationError(
+                f"snapshot has {len(self._by_id)} chunks but identity declares {identity.chunk_count}"
+            )
+
+        # 本地快照从已有块一次性汇总目录，后续选文无需重扫正文。
+        documents = []
+        for document_id, positions in self._by_document.items():
+            chunks = positions.values()
+            first = positions[min(positions)]
+            abstract = None
+            if source_names is not None and document_id in source_names:
+                record = source_names[document_id]
+                title, aliases = record[:2]
+                abstract = record[2] if len(record) == 3 else None
+            else:
+                raw_title, raw_aliases = first.metadata.get("title"), first.metadata.get("aliases")
+                title = raw_title if isinstance(raw_title, str) else None
+                aliases = tuple(name for name in raw_aliases if isinstance(name, str)) if isinstance(
+                    raw_aliases, (tuple, list),
+                ) else ()
+            documents.append(IndexedDocument(
+                document_id=document_id,
+                file_name=first.file_name,
+                chunk_count=len(positions),
+                page_start=min((chunk.page_start for chunk in chunks if chunk.page_start is not None), default=None),
+                page_end=max((chunk.page_end for chunk in chunks if chunk.page_end is not None), default=None),
+                title=title, aliases=aliases, abstract=abstract,
+            ))
+        super().__init__(identity, documents)
+
+    def chunk(self, chunk_id: str) -> DocumentChunk:
+        """读同版本的块，即使调用方修改返回值也能继续核对原文。"""
+        _validate_chunk_id(chunk_id)
+        chunk = self._by_id.get(chunk_id)
+        if chunk is None:
+            raise UnknownChunkError(f"chunk_id {chunk_id!r} is not in index {self.identity.collection_name!r}")
+        return chunk.model_copy(deep=True)
+
+    def document_chunk(self, document_id: str, offset: int) -> DocumentChunk:
+        """按文档内存在的片段排序读取，允许旧索引的位置存在缺口。"""
+        positions = self._by_document.get(document_id)
+        if positions is None or not 0 <= offset < len(positions):
+            raise UnknownChunkError("document passage is not in the index snapshot")
+        return self.chunk(positions[sorted(positions)[offset]].chunk_id)
+
+    def document_page(self, document_id: str, page: int) -> tuple[DocumentChunk, ...]:
+        """从按文档分组的内存块中提取指定页，保留原文顺序。"""
+        self.document(document_id)
+        return tuple(self.chunk(chunk.chunk_id) for _, chunk in sorted(self._by_document[document_id].items())
+                     if chunk.page_start is not None and chunk.page_end is not None
+                     and chunk.page_start <= page <= chunk.page_end)
+
+    def _table_candidates(self, document_id: str) -> Sequence[DocumentChunk]:
+        """使用内存中的同篇原文查找表题，返回独立块副本。"""
+        self.document(document_id)
+        return [self.chunk(chunk.chunk_id) for chunk in self._by_document[document_id].values()
+                if _TABLE_TITLE.match(chunk.content)]
+
+    def _section_rows(self, document_id: str) -> Sequence[tuple[str, int, str | None]]:
+        """复用内存快照的章节元数据。"""
+        return [(chunk.chunk_id, chunk.chunk_index, chunk.metadata.get("heading_path"))
+                for chunk in self._by_document[document_id].values()]
+
+    def _positions(self, document_id: str, start: int, end: int) -> dict[int, DocumentChunk]:
+        """内存已按文档分组，可直接按位置读取。"""
+        return self._by_document[document_id]

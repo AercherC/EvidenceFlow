@@ -20,29 +20,26 @@ from typing import Annotated, Any
 
 from pydantic import Field, TypeAdapter, ValidationError
 
-from evidenceflow.concurrency import PerThread
 from evidenceflow.agent.assessment import (
     AssessmentError, RequirementAssessment, checked_requirements, grounded_search_phrase,
 )
 from evidenceflow.agent.selection import EvidenceSelection, EvidenceSelector
-from evidenceflow.agent.policy import BudgetExceeded, DeadlineExceeded, generation_call_count
-from evidenceflow.agent.result import AgentAnswer, Support, TerminationReason
+from evidenceflow.agent.policy import BudgetExceeded, DeadlineExceeded
+from evidenceflow.agent.result import Support, TerminationReason
 from evidenceflow.agent.adaptive import (
     AdaptiveBudget,
+    AdaptiveAgentService as ProductionAgentService,
     AdaptiveContextBuilderProtocol,
     AdaptiveAgentAnswer as ProductionAgentAnswer,
     AdaptiveActionError as ProductionActionError,
     AdaptiveDecision as ToolDecision,
     AdaptiveEvidenceRecord as ProductionEvidenceRecord,
     EvidenceToolProtocol,
-    GENERATION_CALL_RESERVE,
     MAX_SEARCH_QUERY_CHARS,
     adaptive_decision_json_schema as tool_decision_json_schema,
     decode_action_payload,
     normalize_search_query,
 )
-from evidenceflow.citation import assemble_rag_answer
-from evidenceflow.domain.answer import RAGAnswer
 from evidenceflow.domain.chunk import DocumentChunk, RerankedRetrievedChunk, RetrievedChunk
 from evidenceflow.domain.context import BuiltContext, ContextEvidence, ContextSupport
 from evidenceflow.domain.question import plan_question, split_clauses
@@ -51,10 +48,9 @@ from evidenceflow.domain.generation import (
     GeneratedAnswer,
     LLMMessage,
 )
-from evidenceflow.generation import insufficient_context_answer
 from evidenceflow.llm.base import LLMClient, LLMDeadlineExceeded, llm_deadline
 from evidenceflow.rag.service import GeneratorProtocol
-from evidenceflow.tracing import TraceRecorder, record_built_context, resolve_recorder, safe_record
+from evidenceflow.tracing import TraceRecorder, resolve_recorder, safe_record
 
 ADAPTIVE_ACTION_SCHEMA_NAME = "adaptive_evidence_decision"
 RequirementAssessments = Annotated[tuple[RequirementAssessment, ...], Field(min_length=1)]
@@ -86,6 +82,7 @@ class RequirementAction(ToolDecision):
     """把显式补搜与缺失要点绑定。旧响应可以省略要点标识。"""
 
     requirement_key: str | None = Field(default=None, min_length=1)
+    reason: str | None = Field(default=None, description="既有实验记录中的检索说明。")
 
 
 class AdaptiveDecision(RequirementAction):
@@ -97,8 +94,9 @@ class AdaptiveDecision(RequirementAction):
 def _requirement_action_schema() -> dict:
     """动作修复与正常决策接受同一套字段。"""
     schema = tool_decision_json_schema()
-    schema["properties"]["requirement_key"] = {"type": ["string", "null"]}
-    schema["required"].append("requirement_key")
+    for name in ("reason", "requirement_key"):
+        schema["properties"][name] = {"type": ["string", "null"]}
+        schema["required"].append(name)
     return schema
 
 
@@ -163,13 +161,12 @@ class _RunState:
     selection: EvidenceSelection | None = None
     built_context: BuiltContext | None = None
     direct_answer: bool = False
+    # 共享执行层在每次调用前检查取消；历史离线入口不传取消回调。
+    cancelled: Callable[[], bool] | None = None
 
 
-class AdaptiveAgentService:
+class AdaptiveAgentService(ProductionAgentService):
     """Run first search -> bounded decisions -> synthesis/abstention, with no free tool calls."""
-
-    # 模型与工具可共享；线程只在问答执行期间持有本次证据和预算。
-    _run_state = PerThread(lambda: None)
 
     def __init__(
         self,
@@ -178,13 +175,13 @@ class AdaptiveAgentService:
         generator: GeneratorProtocol,
         *,
         decision_llm: LLMClient,
-        llm_calls_max: int = 5,
-        decision_calls_max: int = 3,
+        llm_calls_max: int | None = None,
+        decision_calls_max: int | None = None,
         searches_max: int = 2,
         opens_max: int = 2,
-        rerank_pairs_max: int = 200,
+        rerank_pairs_max: int | None = None,
         search_pair_upper_bound: int = 100,
-        deadline_seconds: float = 20.0,
+        deadline_seconds: float | None = None,
         clock: Callable[[], float],
         trace_recorder: TraceRecorder | None = None,
         allow_direct_answer: bool = False,
@@ -194,42 +191,17 @@ class AdaptiveAgentService:
         client. ``search_pair_upper_bound`` is the production retriever's per-search pair cap, used
         to charge each real search its upper bound."""
 
-        for value, name in (
-            (llm_calls_max, "llm_calls_max"),
-            (decision_calls_max, "decision_calls_max"),
-            (searches_max, "searches_max"),
-            (opens_max, "opens_max"),
-            (rerank_pairs_max, "rerank_pairs_max"),
-            (search_pair_upper_bound, "search_pair_upper_bound"),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a non-negative integer")
-        if llm_calls_max < GENERATION_CALL_RESERVE or searches_max < 1 or rerank_pairs_max < 1 or search_pair_upper_bound < 1:
-            raise ValueError("llm_calls_max must reserve generation and one repair; search and pair limits must be positive")
-        if searches_max > 3:
-            raise ValueError("searches_max must be at most 3 (first search + up to two rewrites)")
-        self.tools = tools
-        self.context_builder = context_builder
-        self.generator = generator
-        self.decision_llm = decision_llm
-        self.llm_calls_max = llm_calls_max
-        self.decision_calls_max = decision_calls_max
-        self.searches_max = searches_max
-        self.opens_max = opens_max
-        self.rerank_pairs_max = rerank_pairs_max
-        self.search_pair_upper_bound = search_pair_upper_bound
-        self.deadline_seconds = deadline_seconds
-        self.clock = clock
-        self.trace_recorder = trace_recorder
+        # 实验只保留需求评估策略；限额、线程状态、截止时间和引用装配复用生产实现。
+        super().__init__(
+            tools, context_builder, generator, decision_llm=decision_llm,
+            llm_calls_max=llm_calls_max, decision_calls_max=decision_calls_max,
+            searches_max=searches_max, opens_max=opens_max, rerank_pairs_max=rerank_pairs_max,
+            search_pair_upper_bound=search_pair_upper_bound, deadline_seconds=deadline_seconds,
+            clock=clock, trace_recorder=trace_recorder,
+        )
         self.allow_direct_answer = allow_direct_answer
         self._recovery_search = recovery_search
 
-    @property
-    def _state(self) -> _RunState:
-        """取当前线程正在执行的问答状态。"""
-        state = self._run_state
-        assert state is not None
-        return state
 
     # ---------- public entry point ----------
 
@@ -246,7 +218,7 @@ class AdaptiveAgentService:
             searches_max=self.searches_max,
             opens_max=self.opens_max,
             rerank_pairs_max=self.rerank_pairs_max,
-            deadline_monotonic=self.clock() + self.deadline_seconds,
+            deadline_monotonic=self.clock() + self.deadline_seconds if self.deadline_seconds is not None else None,
         )
         previous = self._run_state
         self._run_state = _RunState(budget)
@@ -259,7 +231,7 @@ class AdaptiveAgentService:
     def _run(self, query: str, recorder: TraceRecorder | None) -> AdaptiveAgentAnswer:
         """执行实验策略并生成供评测使用的结果。"""
         try:
-            with llm_deadline(lambda: self._current_budget().deadline_monotonic - self.clock()):
+            with llm_deadline(self._llm_remaining):
                 self._run_search(query)
                 if self.allow_direct_answer and self._can_answer_directly(query):
                     termination, support, generated = self._direct_answer(query)
@@ -273,10 +245,7 @@ class AdaptiveAgentService:
             safe_record(recorder, "run.failed", error_type=type(exc).__name__, stage="adaptive")
             raise
         budget = self._state.budget
-        context = self._state.built_context
-        context_ids = (
-            tuple(entry.chunk_id for entry in context.entries) if context is not None else None
-        )
+        context_ids, supplemental_ids = self._generation_ids()
         included_ids = set(context_ids or ())
         cited_ids = {source.chunk_id for source in answer.sources}
         result = AdaptiveAgentAnswer(
@@ -293,11 +262,7 @@ class AdaptiveAgentService:
             opens=budget.opens,
             actions=tuple(self._state.actions),
             generation_context_chunk_ids=context_ids,
-            supplemental_context_chunk_ids=(
-                tuple(entry.chunk_id for entry in context.entries if entry.search_index != 1)
-                if context is not None
-                else ()
-            ),
+            supplemental_context_chunk_ids=supplemental_ids,
             requirements=self._state.requirements,
             covered_requirement_keys=self._state.selection.covered if self._state.selection else (),
             partial_requirement_keys=self._state.selection.partial if self._state.selection else (),
@@ -353,6 +318,8 @@ class AdaptiveAgentService:
         self._state.direct_answer = True
         self._state.actions.append("answer")
         generated = self._generate(query, context=context)
+        if generated.clarification_required:
+            return "clarification_required", "none", generated
         if generated.status == AnswerStatus.ANSWERED:
             return "answered", "unassessed", generated
         return self._recover_direct_answer(query, generated)
@@ -362,7 +329,7 @@ class AdaptiveAgentService:
     ) -> tuple[TerminationReason, Support, GeneratedAnswer]:
         """直答拒答后最多补搜一次，只有新原文支持完整要点才尝试重新生成。"""
         fallback = ("insufficient_context", "unassessed", refusal)
-        if not self._can_search() or not self._can_call_decisions(2):
+        if self._remaining_searches() <= 0 or not self._can_call_decisions(2):
             return fallback
 
         try:
@@ -387,42 +354,19 @@ class AdaptiveAgentService:
             return self._answer_outcome(query)
         return fallback
 
-    def _current_budget(self) -> AdaptiveBudget:
-        return self._state.budget
-
-    def _charge(self, **changes: int) -> None:
-        self._state.budget = self._current_budget().model_copy(update=changes)
 
     def _can_call_decisions(self, count: int) -> bool:
         """为计划中的评估和最终生成（含格式修复）预留调用额度。"""
-        budget = self._current_budget()
-        return (
-            budget.decision_calls + count <= budget.decision_calls_max
-            and budget.llm_calls + count + GENERATION_CALL_RESERVE <= budget.llm_calls_max
-        )
-
-    def _can_search(self) -> bool:
-        """每次补搜同时受检索轮数和重排配额约束。"""
-        budget = self._current_budget()
-        return (
-            budget.searches < budget.searches_max
-            and budget.rerank_pairs + self.search_pair_upper_bound <= budget.rerank_pairs_max
-        )
+        return self._current_budget().can_call_decision(count)
 
     def _explore(
         self, query: str
     ) -> tuple[TerminationReason, Support, GeneratedAnswer]:
         """按实际上下文覆盖控制探索；新工具结果必须留出下一次评估调用。"""
-        while True:
-            self._check_deadline()
-            if not self._current_budget().can_call_decision():
-                return self._budget_outcome(query)
-            previous = self._state.selection
-            try:
-                decision = self._decide(query)
-            except BudgetExceeded:
-                return self._budget_outcome(query)
+        previous = self._state.selection
+        for decision in self._decisions(query):
             selection = self._state.selection
+            prior, previous = previous, selection
             assert selection is not None
             action = decision.action
             if action in {"answer", "insufficient_evidence"}:
@@ -434,7 +378,7 @@ class AdaptiveAgentService:
                         continue
                 # 模型可能高估可装入容量；给它一次看到真实丢失要点后的改选机会。
                 new_budget_gap = selection.budget_excluded and (
-                    previous is None or previous.budget_excluded != selection.budget_excluded
+                    prior is None or prior.budget_excluded != selection.budget_excluded
                 )
                 if new_budget_gap and self._current_budget().can_call_decision():
                     continue
@@ -455,9 +399,11 @@ class AdaptiveAgentService:
                 self._run_open(decision)
                 self._state.actions.append("open")
 
+        return self._budget_outcome(query)
+
     def _search_missing_requirement(self, missing: tuple[str, ...], *, use_gap_text: bool) -> bool:
         """部分回答前，用尚未查询过的缺失要点定向补搜；仍服从原有工具和评估预算。"""
-        if not self._can_call_decisions(1) or not self._can_search():
+        if not self._can_call_decisions(1) or self._remaining_searches() <= 0:
             return False
         executed = {normalize_search_query(query) for query in self._state.executed_queries}
         for requirement in self._state.requirements:
@@ -535,7 +481,7 @@ class AdaptiveAgentService:
 
     def _resolve_recovery_search(self, question: str, payload: dict[str, Any]) -> dict[str, Any]:
         """直答补搜只校验实际执行的原文线索；没有可用线索就保留首轮拒答。"""
-        if self._current_budget().searches != 1 or not self._can_search():
+        if self._current_budget().searches != 1 or self._remaining_searches() <= 0:
             return {"action": "insufficient_evidence"}
         selection = self._state.selection
         assert selection is not None
@@ -631,9 +577,6 @@ class AdaptiveAgentService:
     ) -> dict[str, Any]:
         """按本轮修复范围选择响应合同，所有模型调用照常计费。"""
 
-        self._check_deadline()
-        if not self._current_budget().can_call_decision():
-            raise BudgetExceeded("adaptive decision call limit reached")
         messages = self._decision_messages(query, repair_code=repair_code, action_only=action_only)
         schema = _requirement_action_schema() if action_only else adaptive_decision_json_schema()
         accepts_clue = self._state.direct_answer and self._current_budget().searches == 1
@@ -643,16 +586,9 @@ class AdaptiveAgentService:
             assessment_schema["properties"].pop("search_clue")
             assessment_schema["required"].remove("search_clue")
             del schema["$defs"]["SearchClue"]
-        budget = self._current_budget()
-        self._charge(llm_calls=budget.llm_calls + 1, decision_calls=budget.decision_calls + 1)
-        safe_record(
-            resolve_recorder(self.trace_recorder), "agent.decision.started",
-            decision_index=self._current_budget().decision_calls,
-        )
-        raw_text = self.decision_llm.generate_json(
-            messages,
-            schema_name="adaptive_evidence_action_repair" if action_only else ADAPTIVE_ACTION_SCHEMA_NAME,
-            json_schema=schema,
+        raw_text = self._call_decision(
+            messages, "adaptive_evidence_action_repair" if action_only else ADAPTIVE_ACTION_SCHEMA_NAME,
+            schema, [item.chunk.chunk_id for item in self._evidence()],
         )
         payload = decode_action_payload(raw_text, error_type=AdaptiveActionError)
         if not accepts_clue and isinstance(requirements := payload.get("requirements"), list):
@@ -664,20 +600,13 @@ class AdaptiveAgentService:
 
     def _run_search(self, query: str, *, recovery: bool = False) -> None:
         """首轮和改写检索共用计费、命中登记和动作记录。"""
-        self._check_deadline()
-        budget = self._current_budget()
-        if budget.rerank_pairs + self.search_pair_upper_bound > budget.rerank_pairs_max:
-            raise BudgetExceeded("adaptive reranker pair limit reached")
-        self._charge(
-            searches=budget.searches + 1,
-            rerank_pairs=budget.rerank_pairs + self.search_pair_upper_bound,
-        )
+        search_index = self._reserve_search()
         self._state.executed_queries.append(query)
         recorder = resolve_recorder(self.trace_recorder)
-        search_index = self._current_budget().searches
         safe_record(recorder, "agent.search.started", search_index=search_index)
         search = self._recovery_search if recovery and self._recovery_search else self.tools.search
-        hits = search(query)
+        with self._search_rerank_deadline():
+            hits = search(query)
         self._record_hits(hits, search_index)
         self._state.actions.append("search")
         safe_record(recorder, "agent.search.completed", search_index=search_index, hit_count=len(hits))
@@ -685,13 +614,10 @@ class AdaptiveAgentService:
     def _run_open(self, decision: ToolDecision) -> None:
         """Open one searched chunk with a code-fixed radius; neighbours carry no similarity score."""
 
-        self._check_deadline()
+        open_index = self._reserve_open()
         chunk_id = decision.clean_chunk_id
         assert chunk_id is not None
-        budget = self._current_budget()
-        self._charge(opens=budget.opens + 1)
         recorder = resolve_recorder(self.trace_recorder)
-        open_index = self._current_budget().opens
         safe_record(recorder, "agent.open.started", open_index=open_index, chunk_id=chunk_id)
         neighborhood = self.tools.open(chunk_id, before=1, after=1)
         self._state.opened_anchors.add(chunk_id)
@@ -745,6 +671,8 @@ class AdaptiveAgentService:
             return "insufficient_evidence", support, self._abstain(query)
         self._state.actions.append("answer")
         generated = self._generate(query)
+        if generated.clarification_required:
+            return "clarification_required", "none", generated
         reason = "answered" if generated.status == AnswerStatus.ANSWERED else "insufficient_context"
         return reason, support, generated
 
@@ -760,52 +688,11 @@ class AdaptiveAgentService:
     def _generate(self, query: str, *, context: BuiltContext | None = None) -> GeneratedAnswer:
         """用已收集的证据生成回答，并记录实际进入生成的 Context。"""
 
-        self._check_deadline()
-        if not self._current_budget().can_generate():
-            raise BudgetExceeded("adaptive generation and repair reserve exhausted")
-        recorder = resolve_recorder(self.trace_recorder)
         if context is None:
             selection = self._state.selection
             assert selection is not None and selection.context.entries
             context = selection.context
-        safe_record(recorder, "context.started")
-        record_built_context(recorder, context)
-        self._state.built_context = context
-        generated = self.generator.generate(query, context)
-        calls = generation_call_count(self.generator, context)
-        budget = self._current_budget()
-        self._charge(llm_calls=budget.llm_calls + calls)
-        if self._current_budget().llm_calls > self._current_budget().llm_calls_max:
-            raise BudgetExceeded("adaptive LLM call limit reached during generation")
-        return generated
-
-    def _abstain(self, query: str) -> GeneratedAnswer:
-        """Deterministic refusal: no generation call and no invented citation."""
-
-        return GeneratedAnswer(
-            status=AnswerStatus.INSUFFICIENT_CONTEXT,
-            answer_text=insufficient_context_answer(query),
-        )
-
-    def _finalize(
-        self,
-        query: str,
-        generated: GeneratedAnswer,
-    ) -> RAGAnswer:
-        """沿用生成时的 Context 校验引用，避免重新组装后标签发生变化。"""
-
-        # Rebuilding after generation would repeat tokenization and could change source labels if
-        # evidence changed; abstention has no generation Context to reuse.
-        context = self._state.built_context
-        if context is None:
-            context = self.context_builder.build_evidence([])
-        return assemble_rag_answer(
-            query=query,
-            generated_answer=generated,
-            built_context=context,
-            retrieved_chunks=list(self._state.hits),
-            trace_recorder=resolve_recorder(self.trace_recorder),
-        )
+        return self._invoke_generation(query, context)
 
     def _evidence(self) -> list[ContextEvidence]:
         """累计候选只负责身份和来源；不再通过轮次、邻文或位置隐式分配优先级。"""
@@ -828,11 +715,6 @@ class AdaptiveAgentService:
     ) -> list[LLMMessage]:
         """呈现累计候选全文及上轮实际覆盖；工具预算限制候选总量，不再截成八条摘要。"""
         budget = self._current_budget()
-        remaining_pairs = budget.rerank_pairs_max - budget.rerank_pairs
-        remaining_searches = min(
-            budget.searches_max - budget.searches,
-            remaining_pairs // self.search_pair_upper_bound,
-        )
         evidence = self._evidence()
         candidates = [
             {
@@ -866,7 +748,7 @@ class AdaptiveAgentService:
             "previous_context_tokens": previous.context.total_tokens if previous else None,
             "context_token_budget": getattr(self.context_builder, "max_context_tokens", None),
             "executed_queries": self._state.executed_queries,
-            "remaining_searches": remaining_searches,
+            "remaining_searches": self._remaining_searches(),
             "remaining_opens": max(0, budget.opens_max - budget.opens),
             "can_assess_after_tool": self._can_call_decisions(2),
             "candidates": candidates,
@@ -995,7 +877,3 @@ class AdaptiveAgentService:
             ),
             LLMMessage(role="user", content=instructions + json.dumps(payload, ensure_ascii=False)),
         ]
-
-    def _check_deadline(self) -> None:
-        if self.clock() > self._current_budget().deadline_monotonic:
-            raise DeadlineExceeded("adaptive agent deadline exceeded")

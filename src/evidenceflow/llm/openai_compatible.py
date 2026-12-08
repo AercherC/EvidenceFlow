@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
 from math import isfinite
+from time import monotonic
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -11,22 +17,40 @@ from openai import OpenAI
 
 from evidenceflow.concurrency import PerThread
 from evidenceflow.domain.generation import LLMMessage
-from evidenceflow.llm.base import LLMConfigurationError, LLMRequestError, remaining_llm_time
+from evidenceflow.llm.base import LLMConfigurationError, LLMOutputLimitError, LLMRequestError, remaining_llm_time
 from evidenceflow.llm.diagnostics import classify_llm_failure
+from evidenceflow.llm.optional_deadline import send_transport
 
-# Structured output mode: json_schema (strict) > json_object > prompt_only.
-# Chosen value (Stage A §S.2): based on artifacts/stage_a/A2_probe.json - deepseek-flash returns
-# 400 for json_schema (response_format type unavailable), while json_object and prompt_only both
-# pass; following the json_schema > json_object > prompt_only priority we select json_object (which
-# requires the Prompt to contain "JSON").
-# This is a fixed constant only: there is no runtime mode downgrade or automatic probing; after
-# switching model/service the probe must be re-run.
+# 默认保留阶段 A 验证过的 DeepSeek JSON Object 协议；支持严格模式的服务可在装配时选用 JSON Schema。
+# 服务拒绝当前协议时直接报错，由调用方显式配置受支持的协议。
 STRUCTURED_OUTPUT_MODE = "json_object"
 STRUCTURED_OUTPUT_MODES = ("json_schema", "json_object", "prompt_only")
 
 # thinking switch (DeepSeek etc.): auto = do not send it, keep the server default; enabled/disabled
 # explicitly turn it on or off.
 THINKING_MODES = ("auto", "enabled", "disabled")
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+@dataclass(frozen=True)
+class TurnModelOptions:
+    """一轮工具决策和生成共用的模型与思考强度。"""
+
+    model: str
+    effort: str | None = None
+
+
+_TURN_MODEL: ContextVar[TurnModelOptions | None] = ContextVar("evidenceflow_turn_model", default=None)
+
+
+@contextmanager
+def turn_model_options(options: TurnModelOptions | None) -> Iterator[None]:
+    """在请求作用域内覆盖传输参数，共享客户端及并发会话仍保留各自配置。"""
+    token = _TURN_MODEL.set(options)
+    try:
+        yield
+    finally:
+        _TURN_MODEL.reset(token)
 
 
 def build_structured_request_params(
@@ -76,14 +100,16 @@ class OpenAICompatibleLLMClient:
         base_url: str,
         model: str,
         temperature: float = 0.0,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
         max_attempts: int = 2,
         structured_output_mode: str = STRUCTURED_OUTPUT_MODE,
         thinking: str = "auto",
+        reasoning_effort: str | None = None,
+        presence_penalty: float | None = None,
         trust_env: bool = False,
         _client: Any | None = None,
     ) -> None:
-        """Validate the configuration and build a synchronous SDK client with no automatic retry and an explicit timeout."""
+        """创建同步客户端；结构化协议在构造时确定，可选思考强度与重复惩罚按配置发送。"""
 
         if api_key is None or not api_key.strip():
             raise LLMConfigurationError("LLM API key is required")
@@ -98,7 +124,7 @@ class OpenAICompatibleLLMClient:
             or not 0 <= temperature <= 2
         ):
             raise LLMConfigurationError("LLM temperature must be between 0 and 2")
-        if (
+        if timeout_seconds is not None and (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
             or not isfinite(timeout_seconds)
@@ -112,8 +138,23 @@ class OpenAICompatibleLLMClient:
             raise LLMConfigurationError("unknown structured output mode")
         if thinking not in THINKING_MODES:
             raise LLMConfigurationError("unknown thinking mode")
+        if reasoning_effort is not None:
+            if reasoning_effort not in REASONING_EFFORTS:
+                raise LLMConfigurationError("unknown reasoning effort")
+            if thinking != "auto":
+                raise LLMConfigurationError("thinking must be auto when reasoning_effort is set")
+        if presence_penalty is not None and (
+            isinstance(presence_penalty, bool)
+            or not isinstance(presence_penalty, (int, float))
+            or not isfinite(presence_penalty)
+            or not -2 <= presence_penalty <= 2
+        ):
+            raise LLMConfigurationError("presence penalty must be between -2 and 2")
         self._structured_output_mode = structured_output_mode
         self._thinking = thinking
+        # 未配置时不发字段，保留既有服务默认；本地运行无需在评测脚本中替换 SDK 方法。
+        self._reasoning_effort = reasoning_effort
+        self._presence_penalty = presence_penalty
         # Refers to the most recent call only; reset when a call starts, and the layer above
         # (Generator) is responsible for aggregating multiple calls.
         self._last_usage: dict | None = None
@@ -123,14 +164,16 @@ class OpenAICompatibleLLMClient:
         self._model = model
         self._temperature = float(temperature)
         self._max_attempts = max_attempts
-        self._timeout_seconds = float(timeout_seconds)
+        self._timeout_seconds = timeout_seconds
+        # 同步请求在推理期间可能没有响应体，读取时限由部署方选择。连接和写入仍有传输边界。
+        timeout = timeout_seconds if timeout_seconds is not None else httpx.Timeout(None, connect=10, write=10, pool=10)
         self._client = _client or OpenAI(
             api_key=api_key,
             base_url=base_url,
             # System proxies are ignored by default: when a local proxy such as Clash is not
             # running, the TLS handshake used to be truncated. Set LLM_TRUST_ENV=true to opt in
             # when outbound traffic must go through a proxy.
-            http_client=httpx.Client(trust_env=bool(trust_env), timeout=float(timeout_seconds)),
+            http_client=httpx.Client(trust_env=bool(trust_env), timeout=timeout),
             # Errors are reported upwards directly at this stage, with no hidden SDK automatic
             # retries or extra waiting.
             max_retries=0,
@@ -170,16 +213,40 @@ class OpenAICompatibleLLMClient:
         )
         return self._complete(messages, extra)
 
-    def _complete(self, messages: Sequence[LLMMessage], extra: dict[str, Any]) -> str:
+    def generate_json_stream(
+        self, messages: Sequence[LLMMessage], *, schema_name: str, json_schema: dict,
+        on_text: Callable[[str], None],
+    ) -> str:
+        """发布已收到的正文 JSON 前缀，同时返回完整响应供既有合同校验。"""
+        extra = build_structured_request_params(
+            self._structured_output_mode, schema_name=schema_name, json_schema=json_schema, messages=messages,
+        )
+        # 显式时限的同步传输沿用已有的中止机制。
+        if remaining_llm_time() is not None:
+            return self._complete(messages, extra)
+        return self._complete(messages, extra, on_text=on_text)
+
+    def _complete(self, messages: Sequence[LLMMessage], extra: dict[str, Any], *,
+                  on_text: Callable[[str], None] | None = None) -> str:
         """Shared request and transient-retry logic; records the latest call's usage and response diagnostics."""
 
         if not messages:
             raise LLMRequestError("LLM messages must not be empty")
         request_messages = [message.model_dump() for message in messages]
         request_extra = dict(extra)
-        if self._thinking != "auto":
+        selection = _TURN_MODEL.get()
+        if selection is not None and selection.effort is not None:
+            # DeepSeek 的 effort 本身决定是否启用思考，避免沿用连接默认的关闭开关。
+            request_extra["reasoning_effort"] = selection.effort
+        elif self._thinking != "auto":
             # DeepSeek's thinking switch (OpenAI format) must be passed through extra_body.
             request_extra["extra_body"] = {"thinking": {"type": self._thinking}}
+        elif self._reasoning_effort is not None:
+            request_extra["reasoning_effort"] = self._reasoning_effort
+        if self._presence_penalty is not None:
+            request_extra["presence_penalty"] = self._presence_penalty
+        if on_text is not None:
+            request_extra.update(stream=True, stream_options={"include_usage": True})
         self._last_usage = None
         self.last_response_info = {}
         content: Any = None
@@ -187,15 +254,22 @@ class OpenAICompatibleLLMClient:
             # 每次传输重算剩余时间，网络重试不能借用一份新的完整预算。
             remaining = remaining_llm_time()
             if remaining is not None:
-                request_extra["timeout"] = min(remaining, self._timeout_seconds)
+                request_extra["timeout"] = (remaining if self._timeout_seconds is None
+                                            else min(remaining, self._timeout_seconds))
             try:
-                response = self._client.chat.completions.create(
-                    model=self._model,
+                response = send_transport(partial(
+                    self._client.chat.completions.create,
+                    model=selection.model if selection is not None else self._model,
                     messages=request_messages,
                     temperature=self._temperature,
                     **request_extra,
-                )
+                ))
+                if on_text is not None:
+                    response = self._collect_stream(response, on_text)
+            except LLMRequestError:
+                raise
             except Exception as exc:
+                remaining_llm_time()
                 classification = classify_llm_failure(exc)
                 retryable = classification in {
                     "timeout",
@@ -205,8 +279,6 @@ class OpenAICompatibleLLMClient:
                 }
                 # Retry once only for categories proven to be potentially transient; configuration
                 # errors and ordinary 4xx fail immediately.
-                if retryable:
-                    remaining_llm_time()
                 if attempt >= self._max_attempts or not retryable:
                     raise LLMRequestError("OpenAI-compatible LLM request failed") from exc
                 continue
@@ -218,9 +290,43 @@ class OpenAICompatibleLLMClient:
             except (AttributeError, IndexError, TypeError) as exc:
                 raise LLMRequestError("OpenAI-compatible LLM returned an invalid completion") from exc
             break
+        if self.last_response_info["finish_reason"] == "length":
+            raise LLMOutputLimitError("Model service stopped at its output or context limit")
         if not isinstance(content, str) or not content.strip():
             raise LLMRequestError("OpenAI-compatible LLM returned empty text")
         return content
+
+    @staticmethod
+    def _collect_stream(stream: Any, on_text: Callable[[str], None]) -> Any:
+        """只传递可见 delta，保留终止原因和用量供完整响应校验。"""
+        pieces = []
+        usage = finish_reason = reasoning = None
+        last_update = 0.0
+        with stream as events:
+            for event in events:
+                remaining_llm_time()
+                usage = getattr(event, "usage", None) or usage
+                if not event.choices:
+                    continue
+                choice = event.choices[0]
+                finish_reason = choice.finish_reason or finish_reason
+                delta = choice.delta
+                thought = getattr(delta, "reasoning_content", None)
+                if thought is not None:
+                    reasoning = bool(reasoning or thought)
+                if delta.content:
+                    pieces.append(delta.content)
+                    now = monotonic()
+                    if now - last_update >= 0.05:
+                        on_text("".join(pieces))
+                        last_update = now
+        content = "".join(pieces)
+        if content:
+            on_text(content)
+        if finish_reason is None:
+            raise LLMRequestError("OpenAI-compatible LLM stream ended without a final choice")
+        message = SimpleNamespace(content=content, reasoning_content=reasoning)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish_reason)], usage=usage)
 
     def _record_response(self, response: Any, choice: Any) -> None:
         """Extract usage and reasoning_content diagnostics; any missing field is treated as "absent"."""

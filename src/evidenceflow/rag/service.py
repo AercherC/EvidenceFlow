@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from evidenceflow.citation import assemble_rag_answer
+from evidenceflow.citation import CitationValidationError, assemble_rag_answer
 from evidenceflow.domain.answer import RAGAnswer
 from evidenceflow.domain.chunk import (
     RerankedRetrievedChunk,
@@ -12,6 +12,8 @@ from evidenceflow.domain.chunk import (
 )
 from evidenceflow.domain.context import BuiltContext
 from evidenceflow.domain.generation import GeneratedAnswer
+from evidenceflow.generation import Generator
+from evidenceflow.retrieval.clause_branch import ClauseBranchRetriever
 from evidenceflow.tracing import TraceRecorder, record_built_context, resolve_recorder, safe_record
 
 
@@ -72,15 +74,23 @@ class RAGService:
         # Track the current stage name so a failure can write run.failed.stage.
         stage = "retrieval"
         try:
-            # Pass no override parameters to the Retriever, so the formal Final Top-K frozen by the
-            # Composition Root is used.
-            retrieved_chunks = self._retriever.retrieve(query)
+            # 普通 RAG 也复用带来源的题项计划，保留组装时设置的输出深度。
+            plan = None
+            if isinstance(self._retriever, ClauseBranchRetriever):
+                plan = self._retriever.plan_query(query)
+                retrieved_chunks = self._retriever.retrieve_plan(plan).hits
+            else:
+                retrieved_chunks = self._retriever.retrieve(query)
             stage = "context"
             safe_record(recorder, "context.started")
             built_context = self._context_builder.build(retrieved_chunks)
             record_built_context(recorder, built_context)
             stage = "generation"
-            generated_answer = self._generator.generate(query, built_context)
+            if isinstance(self._generator, Generator):
+                # 传递同一份来源计划；格式和引用修复统一由生成器负责。
+                generated_answer = self._generator.generate(query, built_context, plan=plan)
+            else:
+                generated_answer = self._generator.generate(query, built_context)
             stage = "citation_validation"
             answer = assemble_rag_answer(
                 query=query,
@@ -90,6 +100,9 @@ class RAGService:
                 trace_recorder=recorder,
             )
         except Exception as exc:
+            # 修复后的引用可能在生成器内被拒绝，监控仍归入原有的引用校验失败类别。
+            if stage == "generation" and isinstance(exc, CitationValidationError):
+                stage = "citation_validation"
             # Record run.failed first (only the exception class name and stage, never the message),
             # then re-raise as is:
             # no wrapping and no chain rewriting, so callers (CLI error-prefix mapping, etc.) see

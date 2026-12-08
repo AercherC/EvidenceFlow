@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict
 
 from evidenceflow.domain.context import BuiltContext
+from evidenceflow.domain.grounding import numbers_in as numbers_in
 
 _CITATION = re.compile(r"\[S\d+\]")
 _LINE_END_HYPHEN = re.compile(r"-\s*\n\s*")
@@ -35,10 +36,6 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])(?=\s)|(?<=[。！？；])")
 # 逐项答案的序号在切句前移除，避免被当作句末数字事实。
 _ORDERED_ITEM_START = re.compile(r"(?m)^[ \t]*\d+\.[ \t]+")
 _LEADING_LABELS = re.compile(r"^(\s*\[S\d+\])+")
-# A number: digits with optional decimal part, after thousands separators are dropped.
-_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w])")
-# Enumeration markers that carry no claim: "(1)", "1)", "1." at the start of a line or sentence.
-_ENUMERATION = re.compile(r"(?:^|\s)\(?\d\)|^\s*\d\.(?=\s)")
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]")
 
 
@@ -115,13 +112,6 @@ def split_sentences(answer: str) -> list[tuple[str, tuple[str, ...]]]:
             if piece.strip():
                 sentences.append(piece)
     return [(text, tuple(dict.fromkeys(_CITATION.findall(text)))) for text in sentences]
-
-
-def numbers_in(text: str) -> list[str]:
-    text = unicodedata.normalize("NFKC", _CITATION.sub("", text))
-    text = _ENUMERATION.sub(" ", text)
-    text = _THOUSANDS_GROUPED.sub(lambda m: m.group(0).replace(",", ""), text)
-    return list(dict.fromkeys(_NUMBER.findall(text)))
 
 
 def key_terms_in(text: str) -> list[str]:

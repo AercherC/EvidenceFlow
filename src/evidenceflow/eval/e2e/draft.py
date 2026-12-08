@@ -187,17 +187,6 @@ class SpanCandidate(ContractModel):
     kind: Literal["numeric", "entity"]
 
 
-class DerivedClaim(ContractModel):
-    """One claim derived from a source sentence.
-
-    `text` always equals the source sentence, and empty `answer_keys` means key_matchable=false.
-    """
-
-    text: str
-    span: str
-    answer_keys: list[list[str]]
-
-
 class QuotaReport(ContractModel):
     """Batch-level quota validation result; when `ok=false`, `violations` lists each unmet requirement."""
 

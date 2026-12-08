@@ -175,7 +175,7 @@ def main(
         recorder.start_run(args.query)
     try:
         try:
-            # 延迟导入组合根，注入测试服务时不加载模型和 Chroma。
+            # 延迟导入组合根，注入测试服务时不加载模型和 Milvus。
             if agent_service is None:
                 from evidenceflow.runtime import build_agent_service
 

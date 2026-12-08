@@ -27,7 +27,7 @@ pointer is untouched, and the reasons are written to the summary's ``quality_gat
 --discard-staging exit codes (A3.2): 0 = the collection was deleted and the pointer cleared;
 2 = refused, nothing was changed (the state file is missing, unreadable or fails validation, with
 stderr ``REFUSED: cannot read lifecycle state <path>: <exception type>: <message>``; no registered
-staging; the target is active/previous); 1 = an error occurred while connecting to Chroma, listing
+staging; the target is active/previous); 1 = an error occurred while connecting to Milvus, listing
 or deleting the collection (stderr ``FAILED: <exception type>: <message>``; when the deletion fails
 the staging pointer is left unchanged so the operation can be retried after a fix). Both error kinds
 print a single line and never raise a traceback.
@@ -36,6 +36,7 @@ print a single line and never raise a traceback.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -47,20 +48,14 @@ if str(ROOT / "src") not in sys.path:
 from evidenceflow.config import Settings  # noqa: E402
 from evidenceflow.knowledge import IndexLifecycle, LifecycleState  # noqa: E402
 from evidenceflow.knowledge.staging import (  # noqa: E402
-    EMBEDDING_DIMENSION,
-    Observed,
     ProtectedCollectionError,
-    StageReporter,
     StagingBuildRefused,
-    StagingPorts,
     activate_validated_staging,
-    build_staging_collection_name,
     discard_staging_collection,
     index_update,
     make_real_ports,
-    mark_collection_lifecycle,
+    refresh_source_catalog,
     run_staging_build,
-    verify_quality_report_for_activation,
 )
 
 DEFAULT_JOB_DIR = ROOT / "artifacts/stage_a/A3_staging_jobs"
@@ -73,17 +68,17 @@ def _one_line(exc: BaseException) -> str:
 
 
 def run_discard_only(settings: Settings) -> int:
-    """--discard-staging: only connect to Chroma to delete the registered staging and clear the pointer, loading no model at all.
+    """--discard-staging: only connect to Milvus to delete the registered staging and clear the pointer, loading no model at all.
 
     Every error collapses into a single stderr line plus an exit code, never a traceback:
     - the state file is missing, unreadable or fails validation -> ``REFUSED: cannot read lifecycle state ...``, exit code 2 (nothing changed);
     - no registered staging, or the target is protected -> ``REFUSED: ...``, exit code 2 (nothing changed);
-    - an error while connecting to Chroma, listing or deleting the collection (or clearing the pointer afterwards) -> ``FAILED: ...``, exit code 1.
+    - an error while connecting to Milvus, listing or deleting the collection (or clearing the pointer afterwards) -> ``FAILED: ...``, exit code 1.
       The pointer stays unchanged when the deletion fails: ``discard_staging_collection`` deletes the collection first and clears the pointer second.
     """
 
     state_path = Path(settings.index_state_path)
-    # Step one only reads the state file: Chroma is not connected yet, so any failure here means
+    # Step one only reads the state file: Milvus is not connected yet, so any failure here means
     # nothing
     # changed and counts as "refused to start".
     try:
@@ -96,20 +91,20 @@ def run_discard_only(settings: Settings) -> int:
         )
         return 2
     try:
-        import chromadb
+        from evidenceflow.storage.milvus import connect_store, list_collections, physical_collection_name
 
-        client = chromadb.PersistentClient(path=str(settings.vector_db_path))
+        client = connect_store(settings)
         discard_staging_collection(
             lifecycle,
-            lambda name: client.delete_collection(name),
-            lambda: {item.name for item in client.list_collections()},
+            lambda name: client.drop_collection(physical_collection_name(name)),
+            lambda: list_collections(client),
         )
     except (StagingBuildRefused, ProtectedCollectionError) as exc:
         # Nothing has been deleted and the state file is untouched, so this counts as "refused to
         # start".
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:  # noqa: BLE001 - Chroma connect/list/delete failures are all reported as an execution failure
+    except Exception as exc:  # noqa: BLE001 - Milvus connect/list/delete failures are all reported as an execution failure
         # When the deletion fails, discard_staging_collection has not cleared the pointer yet, so
         # the state
         # still matches reality and the operation can be retried after a fix.
@@ -128,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--activate", action="store_true", help="校验通过后激活（默认不激活）")
     parser.add_argument(
+        "--refresh-source-catalog", action="store_true",
+        help="登记语料根目录 .evidenceflow-sources.json 提供的名称与摘要，补可核对的 PDF 标题并复用已有向量",
+    )
+    parser.add_argument(
         "--quality-report",
         type=Path,
         default=None,
@@ -139,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--discard-after-validate",
         action="store_true",
-        help="校验通过后通过 Chroma API 删除 staging collection 并清空 staging 指针；校验失败时保留",
+        help="校验通过后通过 Milvus API 删除 staging collection 并清空 staging 指针；校验失败时保留",
     )
     parser.add_argument(
         "--discard-staging",
@@ -167,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(args: argparse.Namespace, settings: Settings) -> int:
     """在持有生命周期写锁时执行 CLI 指定的索引操作。"""
+    if args.refresh_source_catalog and (args.discard_staging or args.activate_staging):
+        raise StagingBuildRefused("--refresh-source-catalog 只用于构建候选索引")
 
     if args.discard_staging:
         if args.activate or args.discard_after_validate or args.expected_chunk_ids_from_active:
@@ -208,15 +209,34 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
         )
         return code
     try:
+        active = None
+        pipeline = None
+        if args.refresh_source_catalog:
+            try:
+                state = LifecycleState.model_validate_json(settings.index_state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise StagingBuildRefused("无法读取正式索引的生命周期状态") from exc
+            active = state.active
+            previous, sources = refresh_source_catalog(settings, active)
+            if sources == previous.sources:
+                print(json.dumps({"outcome": "SOURCE_CATALOG_UP_TO_DATE"}, ensure_ascii=False))
+                return 0
+            pipeline = previous.pipeline
+            # 新目录发布在独立物理集合中，块身份与向量取自原正式版本。
+            ports = replace(make_real_ports(settings, source_files=(), copy_from=active), scan_sources=lambda: sources)
+        else:
+            ports = make_real_ports(settings)
         code, summary = run_staging_build(
             settings,
-            make_real_ports(settings),
+            ports,
             job_dir=args.job_dir,
-            expected_chunk_ids_from_active=args.expected_chunk_ids_from_active,
+            expected_chunk_ids_from_active=args.expected_chunk_ids_from_active or args.refresh_source_catalog,
             activate=args.activate,
             discard_after_validate=args.discard_after_validate,
             quality_report_path=args.quality_report,
             repo_root=ROOT,
+            expected_active=active,
+            pipeline=pipeline,
         )
     except StagingBuildRefused as exc:
         # Only pre-build refusals reach this point; post-build guard refusals are returned by

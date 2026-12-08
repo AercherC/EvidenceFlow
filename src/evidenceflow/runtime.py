@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import logging
 import time
-from collections import defaultdict
 from functools import partial
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 from evidenceflow.agent import AgentService, EvidenceTools, Widener, load_paper_names
 from evidenceflow.agent.adaptive import AdaptiveAgentService
+from evidenceflow.agent.tools import EntitySource
 
 if TYPE_CHECKING:
     from evidenceflow.agent.experimental import AdaptiveAgentService as HybridAgentService
+    from evidenceflow.redis_slots import RedisAskSlots
 from evidenceflow.config import Settings
 from evidenceflow.context import ContextBuilder
 from evidenceflow.domain.chunk import DocumentChunk
-from evidenceflow.domain.evidence import EvidenceIndexIdentity
+from evidenceflow.domain.evidence import EvidenceIndexIdentity, IndexedDocument, SourceCatalogText
 from evidenceflow.embedding import BgeM3EmbeddingProvider
 from evidenceflow.generation import Generator
 from evidenceflow.ingestion import BgeM3Tokenizer, IngestionService
@@ -29,11 +32,22 @@ from evidenceflow.knowledge import (
     IndexLifecycle,
     IndexPointer,
     LifecycleState,
+    load_manifest,
 )
 from evidenceflow.llm import OpenAICompatibleLLMClient
 from evidenceflow.rag import RAGService
 from evidenceflow.rag.service import GeneratorProtocol, RetrieverProtocol
-from evidenceflow.retrieval.clause_branch import paper_passage
+from evidenceflow.retrieval.clause_branch import BoundedLexicalSearch, paper_passage
+from evidenceflow.retrieval.clause_bm25 import catalog_terms
+from evidenceflow.retrieval.document_semantic import DocumentSemanticIndex
+# 保留旧评测入口名称；目录规则由 retrieval.catalog 统一维护。
+from evidenceflow.retrieval.catalog import (
+    document_recall_texts as _document_recall_texts,
+    resolve_paper_aliases as _resolve_paper_aliases,
+)
+from evidenceflow.retrieval.evidence_navigation import SnapshotNavigator
+from evidenceflow.retrieval.milvus_dense import MilvusEvidenceSnapshot, MilvusSnapshotError
+from evidenceflow.retrieval.retriever import DenseSearch
 from evidenceflow.retrieval import (
     BM25Index,
     ClauseBranchRetriever,
@@ -48,7 +62,7 @@ from evidenceflow.retrieval import (
 )
 from evidenceflow.tracing import TraceRecorder
 from evidenceflow.storage import (
-    ChromaVectorStore,
+    MilvusVectorStore,
     VectorStoreConfigurationError,
     read_collection_metadata,
 )
@@ -75,7 +89,7 @@ def expected_embedding_dimension(embedding_provider: object) -> int:
 
 
 def build_llm_client(settings: Settings) -> OpenAICompatibleLLMClient:
-    """Map Settings to explicit LLM client arguments inside the single Composition Root."""
+    """统一装配 LLM 客户端，按运行配置显式选择请求协议。"""
 
     return OpenAICompatibleLLMClient(
         api_key=settings.llm_api_key,
@@ -84,8 +98,36 @@ def build_llm_client(settings: Settings) -> OpenAICompatibleLLMClient:
         temperature=settings.llm_temperature,
         timeout_seconds=settings.llm_timeout_seconds,
         max_attempts=settings.llm_max_attempts,
+        structured_output_mode=settings.llm_structured_output_mode,
         thinking=settings.llm_thinking,
+        reasoning_effort=settings.llm_reasoning_effort,
+        presence_penalty=settings.llm_presence_penalty,
         trust_env=settings.llm_trust_env,
+    )
+
+
+def build_api_shared_slots(settings: Settings) -> RedisAskSlots:
+    """为 API 和 WebUI 装配同一 Redis 协调器，权限检查与准入共用客户端。"""
+    try:
+        from redis.asyncio import Redis
+        from redis.asyncio.retry import Retry
+        from redis.backoff import NoBackoff
+
+        from evidenceflow.redis_slots import RedisAskSlots
+    except ImportError:
+        raise RuntimeError("请先安装可选依赖 evidenceflow[redis]") from None
+    if settings.api_redis_url is None:
+        raise ValueError("API_REDIS_URL 未配置")
+    try:
+        client = Redis.from_url(
+            settings.api_redis_url.get_secret_value(),
+            socket_connect_timeout=1, socket_timeout=1, retry=Retry(NoBackoff(), 0),
+        )
+    except ValueError:
+        raise ValueError("API_REDIS_URL 格式无效") from None
+    return RedisAskSlots(
+        client, key=settings.api_redis_slots_key, limit=settings.api_redis_global_slots,
+        lease_seconds=settings.api_redis_lease_seconds,
     )
 
 
@@ -193,7 +235,7 @@ def guard_ingest_target(settings: Settings, collection_name: str) -> None:
                 f"Refusing to ingest into the ACTIVE collection {active!r}; "
                 "build a staging index with scripts/build_staging_index.py instead"
             )
-    metadata = read_collection_metadata(settings.vector_db_path, collection_name)
+    metadata = read_collection_metadata(settings, collection_name)
     if metadata is not None and metadata.get("lifecycle") == "ACTIVE":
         raise ActiveIndexProtectedError(
             f"Refusing to ingest into collection {collection_name!r}: its metadata is "
@@ -213,7 +255,7 @@ def _metadata_cache(settings: Settings) -> Callable[[str], dict[str, Any] | None
 
     def read(name: str) -> dict[str, Any] | None:
         if name not in cache:
-            cache[name] = read_collection_metadata(settings.vector_db_path, name)
+            cache[name] = read_collection_metadata(settings, name)
         return cache[name]
 
     return read
@@ -224,7 +266,7 @@ def _open_active_store(
     collection_name: str,
     *,
     read_metadata: Callable[[str], dict[str, Any] | None] | None = None,
-) -> ChromaVectorStore:
+) -> MilvusVectorStore:
     """Open the collection resolved from the active pointer; validation completes before any model
     is loaded.
 
@@ -235,12 +277,12 @@ def _open_active_store(
     collection.
     """
 
-    read = read_metadata or (lambda name: read_collection_metadata(settings.vector_db_path, name))
+    read = read_metadata or (lambda name: read_collection_metadata(settings, name))
     metadata = read(collection_name)
     if metadata is None:
         raise ActiveCollectionError(
             f"Lifecycle active collection {collection_name!r} does not exist in "
-            f"{settings.vector_db_path}; check {settings.index_state_path} and VECTOR_DB_PATH"
+            f"Milvus; check {settings.index_state_path} and MILVUS_URI"
         )
     lifecycle = metadata.get("lifecycle")
     if lifecycle != "ACTIVE":
@@ -249,7 +291,7 @@ def _open_active_store(
             "expected 'ACTIVE'"
         )
     try:
-        return ChromaVectorStore(settings.vector_db_path, collection_name, create_if_missing=False)
+        return MilvusVectorStore(settings, collection_name, create_if_missing=False)
     except VectorStoreConfigurationError as exc:
         raise ActiveCollectionError(
             f"Cannot open lifecycle active collection {collection_name!r}: {exc}"
@@ -268,15 +310,15 @@ def require_lifecycle_consistency(
     that a crash left two Collections claiming ACTIVE. Reporting it at startup is far cheaper than
     discovering it during an incident, and the caller decides whether it is fatal. The documented
     benign case (two ACTIVE Collections after a crash between promote and demote) must not take the
-    service down, so ``build_retriever`` logs and continues, while ``repair_lifecycle_flags.py``
-    offers the fix.
+    service down, so ``build_retriever`` logs and continues. 正式标记变更由 ``IndexLifecycle``
+    提交；此入口只报告指针与集合元数据的不一致，不修改发布状态。
     """
 
     if not _lifecycle_governed(settings):
         return ()
     state = _load_lifecycle_state(settings)
     lifecycle = IndexLifecycle(settings.index_state_path, state.knowledge_base_id)
-    read = read_metadata or (lambda name: read_collection_metadata(settings.vector_db_path, name))
+    read = read_metadata or (lambda name: read_collection_metadata(settings, name))
 
     def read_flag(name: str) -> str | None:
         metadata = read(name)
@@ -298,7 +340,7 @@ def build_ingestion_service(settings: Settings) -> IngestionService:
         settings.source_docs_path,
         BgeM3Tokenizer(settings.embedding_model),
         BgeM3EmbeddingProvider(settings.embedding_model, device=settings.model_device),
-        ChromaVectorStore(settings.vector_db_path, collection_name),
+        MilvusVectorStore(settings, collection_name),
         chunk_size=settings.chunk_size,
         chunk_overlap=settings.chunk_overlap,
         chunk_strategy=settings.chunk_strategy,
@@ -308,27 +350,11 @@ def build_ingestion_service(settings: Settings) -> IngestionService:
 def build_retriever(
     settings: Settings, *, trace_recorder: TraceRecorder | None = None
 ) -> DenseRerankerRetriever | ClauseBranchRetriever:
-    """Assemble production retrieval: Exact Dense Top50 -> Learned Reranker -> Top8 (Settings defaults).
+    """组装问答检索，绑定生命周期发布的 Milvus 集合。"""
 
-    With ``multi_doc_strategy="clause_branch"`` the same components are wrapped in
-    ``ClauseBranchRetriever``: queries the R2 rule splits get clause branches, every other query
-    still goes through the DenseRerankerRetriever built here, unchanged.
+    retriever, _ = _build_milvus_retrieval(settings, trace_recorder=trace_recorder)
+    return retriever
 
-    ``trace_recorder`` is optional (default None) and is passed through to
-    ``DenseRerankerRetriever`` unchanged; it only observes and does not change behavior.
-
-    Dense candidates use the in-process ``ExactDenseIndex`` (numpy.exact) rather than Chroma HNSW:
-    HNSW's approximate results are not guaranteed to be identical across processes, which would
-    make A/B experiments non-reproducible question by question; while the full inner-product cost
-    of 817 vectors is negligible. Chroma remains the single persistent source.
-
-    This is a thin wrapper over ``_read_index_snapshot`` + ``_build_retriever_from_snapshot``: the
-    public contract (returned type, validation order, errors) is unchanged, and
-    ``build_evidence_tools`` reuses the same two steps over its own single read.
-    """
-
-    snapshot = _read_index_snapshot(settings)
-    return _build_retriever_from_snapshot(settings, snapshot, trace_recorder=trace_recorder)
 
 
 @dataclass(frozen=True)
@@ -339,10 +365,28 @@ class _IndexSnapshot:
     embedding_provider: BgeM3EmbeddingProvider
     exact_index: ExactDenseIndex
     identity: EvidenceIndexIdentity | None = None
+    source_names: Mapping[str, SourceCatalogText] | None = None
+
+
+def _source_names_for_index(
+    pointer: IndexPointer | None, *, validation_error: type[Exception] = ActiveCollectionError,
+) -> dict[str, SourceCatalogText]:
+    """读取同版目录的标题、别名和摘要，旧索引仍可从已有块组装名称。"""
+    if pointer is None:
+        return {}
+    try:
+        manifest = load_manifest(pointer.manifest_path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise validation_error("无法读取索引的来源目录") from exc
+    if IndexPointer.from_manifest(manifest, status=pointer.status, manifest_path=pointer.manifest_path) != pointer:
+        raise validation_error("来源目录与索引指针不一致")
+    return {source.document_id: (source.title, source.aliases, source.abstract) for source in manifest.sources}
 
 
 def _read_exact_index(
-    store: ChromaVectorStore, *, validation_error: type[Exception] = ExactDenseIndexError,
+    store: MilvusVectorStore, *, validation_error: type[Exception] = ExactDenseIndexError,
 ) -> tuple[tuple[DocumentChunk, ...], ExactDenseIndex]:
     """读取同一批块和向量构建 Exact 索引，返回后释放集合返回的原始向量。"""
     pairs = list(store.iter_all_chunks_with_embeddings())
@@ -394,9 +438,8 @@ def _read_index_snapshot(
     # order/mode (get_or_create).
     governed = _lifecycle_governed(settings)
     pointer_before = None
-    if governed and bind_identity:
-        # Only the identity-bound path pays for the second read of the pointer; ``build_retriever``
-        # keeps its historical state-file access pattern.
+    if governed:
+        # 普通 RAG 也会从发布目录选文，读取正文和目录必须使用同一指针。
         pointer_before = _load_lifecycle_state(settings).active
         if collection_name != pointer_before.collection_name:
             raise ActiveCollectionError(
@@ -406,8 +449,8 @@ def _read_index_snapshot(
     if governed:
         # A pointer/flag divergence is reported, not fatal to reads: the active pointer alone
         # decides what is served, so an over-privileged previous Collection (the documented
-        # post-crash state) must not take the service down. ``verify_active_index.py`` and
-        # ``repair_lifecycle_flags.py`` act on the report.
+        # post-crash state) must not take the service down. 此处记录只读一致性报告，
+        # 集合状态变更仍由 IndexLifecycle 的提交路径维护。
         problems = require_lifecycle_consistency(settings, read_metadata=read_metadata)
         if problems:
             logger.warning("lifecycle pointer/flag divergence: %s", "; ".join(problems))
@@ -430,17 +473,18 @@ def _read_index_snapshot(
         # the store exactly as before (no new keyword), so existing stores and test doubles are
         # unaffected.
         vector_store = (
-            ChromaVectorStore(
-                settings.vector_db_path, collection_name, create_if_missing=False
+            MilvusVectorStore(
+                settings, collection_name, create_if_missing=False
             )
             if read_only
-            else ChromaVectorStore(settings.vector_db_path, collection_name)
+            else MilvusVectorStore(settings, collection_name)
         )
     chunks, exact_index = _read_exact_index(vector_store)
     _validate_exact_dimension(exact_index, embedding_provider)
+    source_names = _source_names_for_index(pointer_before)
     identity = (
         _bind_identity_to_snapshot(settings, collection_name, exact_index.size, pointer_before)
-        if bind_identity
+        if bind_identity or pointer_before is not None
         else None
     )
     return _IndexSnapshot(
@@ -448,6 +492,7 @@ def _read_index_snapshot(
         embedding_provider=embedding_provider,
         exact_index=exact_index,
         identity=identity,
+        source_names=source_names,
     )
 
 
@@ -501,21 +546,38 @@ def _build_retriever_from_snapshot(
     *,
     trace_recorder: TraceRecorder | None = None,
 ) -> DenseRerankerRetriever | ClauseBranchRetriever:
-    """Wire retrieval over an already-read snapshot; opens no collection and reads no vector twice."""
+    """以 Milvus 同版正文和 Exact 向量组装可复现的本地检索。"""
 
-    exact_index = snapshot.exact_index
+    bm25 = (
+        BM25Index({chunk.chunk_id: chunk.content for chunk in snapshot.chunks}, SentencePieceTerms(settings.embedding_model))
+        if settings.multi_doc_strategy == "clause_branch" and settings.clause_branch_bm25_k else None
+    )
+    return _assemble_retriever(
+        settings, snapshot.embedding_provider, snapshot.exact_index, snapshot.exact_index.size,
+        snapshot.chunks, bm25=bm25, trace_recorder=trace_recorder, source_names=snapshot.source_names,
+    )
+
+
+def _assemble_retriever(
+    settings: Settings, embedding_provider: BgeM3EmbeddingProvider, dense_search: DenseSearch, dense_depth: int,
+    documents: Iterable[DocumentChunk | IndexedDocument], *, bm25: BM25Index | None = None,
+    bounded_lexical: BoundedLexicalSearch | None = None, trace_recorder: TraceRecorder | None = None,
+    source_names: Mapping[str, SourceCatalogText] | None = None,
+) -> DenseRerankerRetriever | ClauseBranchRetriever:
+    """两种快照共用重排器、论文别名解析和各检索分支的配额。"""
+
     dense_retriever = DenseRetriever(
-        snapshot.embedding_provider,
-        exact_index,
+        embedding_provider,
+        dense_search,
         top_k=settings.reranker_input_k,
     )
 
     def build_reranker(model: str, max_length: int, max_candidates: int) -> LearnedReranker:
-        """两种重排器共用设备与批大小，候选容量由对应检索路径的配额决定。"""
+        """基础和篇内重排共用独立设备设置，未覆盖时仍沿用 Embedding 的默认设备。"""
         return LearnedReranker(
             TransformersCrossEncoderScorer(
                 model,
-                device=settings.model_device,
+                device=settings.reranker_device or settings.model_device,
                 dtype=settings.reranker_dtype,
                 max_length=max_length,
             ),
@@ -540,26 +602,19 @@ def _build_retriever_from_snapshot(
     )
     if settings.multi_doc_strategy == "off":
         return retriever
-    # BM25 covers the same chunks as the Exact index, read from the same Chroma snapshot.
-    bm25 = (
-        BM25Index(
-            {chunk.chunk_id: chunk.content for chunk in snapshot.chunks},
-            SentencePieceTerms(settings.embedding_model),
-        )
-        if settings.clause_branch_bm25_k
-        else None
-    )
+    documents = list(documents)
     paper_names = load_paper_names(settings.clause_branch_paper_manifest)
-    file_names, explicit_names = _resolve_paper_aliases(snapshot, paper_names)
+    file_names, explicit_names, catalog_names = _resolve_paper_aliases(documents, paper_names, source_names=source_names)
     paper_aliases = {**file_names, **explicit_names} if settings.clause_branch_file_aliases else explicit_names
     paper_reranker = (
         build_reranker("cross-encoder/ms-marco-MiniLM-L6-v2", min(settings.reranker_max_length, 512), base_depth)
         if paper_names and paper_aliases else None
     )
+    lexical_texts, semantic_texts = _document_recall_texts(documents, source_names)
     return ClauseBranchRetriever(
         retriever,
         bm25,
-        dense_depth=exact_index.size,
+        dense_depth=dense_depth,
         clause_pool_k=settings.clause_branch_pool_k,
         bm25_k=settings.clause_branch_bm25_k,
         pair_budget=settings.clause_branch_pair_budget,
@@ -568,32 +623,21 @@ def _build_retriever_from_snapshot(
         trace_recorder=trace_recorder,
         paper_aliases=paper_aliases,
         exact_paper_names=file_names,
+        catalog_names=catalog_names,
         paper_reranker=paper_reranker,
         single_query_bm25=settings.clause_branch_single_query_bm25,
-        parallel_papers=settings.clause_branch_parallel_papers,
+        single_query_hybrid=settings.clause_branch_single_query_hybrid,
         balance_two_part_queries=settings.clause_branch_balance_two_part_queries,
+        bounded_lexical=bounded_lexical,
+        document_bm25=(
+            BM25Index(lexical_texts, catalog_terms) if settings.clause_branch_document_recall and lexical_texts else None
+        ),
+        document_recall_mode=settings.clause_branch_document_recall_mode,
+        document_semantic=(
+            DocumentSemanticIndex(semantic_texts, embedding_provider)
+            if settings.clause_branch_document_semantic_recall and semantic_texts else None
+        ),
     )
-
-
-def _resolve_paper_aliases(
-    snapshot: _IndexSnapshot, paper_names: dict[str, str],
-) -> tuple[dict[str, str], dict[str, str]]:
-    """从同一快照解析唯一 PDF 名和显式别名，保留两类命名的启用范围。"""
-    documents_by_file: dict[str, set[str]] = defaultdict(set)
-    documents_by_stem: dict[str, set[str]] = defaultdict(set)
-    for chunk in snapshot.chunks:
-        documents_by_file[chunk.file_name].add(chunk.document_id)
-        if Path(chunk.file_name).suffix.casefold() == ".pdf":
-            stem = Path(chunk.file_name).stem.replace("_", " ").strip().casefold()
-            if stem:
-                documents_by_stem[stem].add(chunk.document_id)
-    file_aliases = {stem: next(iter(ids)) for stem, ids in documents_by_stem.items() if len(ids) == 1}
-    explicit_aliases = {
-        alias.casefold(): next(iter(documents_by_file[file_name]))
-        for alias, file_name in paper_names.items()
-        if len(documents_by_file[file_name]) == 1
-    }
-    return file_aliases, explicit_aliases
 
 
 class IndexEvaluationError(RuntimeError):
@@ -670,10 +714,10 @@ def build_evaluation_index(
 
     pointer_before = _evaluation_pointer(settings, target)
     collection_name = pointer_before.collection_name
-    metadata = read_collection_metadata(settings.vector_db_path, collection_name)
+    metadata = read_collection_metadata(settings, collection_name)
     if metadata is None:
         raise IndexEvaluationError(
-            f"{target} collection {collection_name!r} does not exist in {settings.vector_db_path}"
+            f"{target} collection {collection_name!r} does not exist in Milvus"
         )
     expected_flag = pointer_before.status
     if metadata.get("lifecycle") != expected_flag:
@@ -682,8 +726,8 @@ def build_evaluation_index(
             f"{expected_flag!r} for the {target} pointer"
         )
     try:
-        store = ChromaVectorStore(
-            settings.vector_db_path, collection_name, create_if_missing=False
+        store = MilvusVectorStore(
+            settings, collection_name, create_if_missing=False
         )
     except VectorStoreConfigurationError as exc:
         raise IndexEvaluationError(
@@ -705,6 +749,7 @@ def build_evaluation_index(
         embedding_provider=embedding_provider,
         exact_index=exact_index,
         identity=identity,
+        source_names=_source_names_for_index(pointer_before, validation_error=IndexEvaluationError),
     )
     retriever = _build_retriever_from_snapshot(settings, snapshot, trace_recorder=trace_recorder)
     context_builder = build_context_builder(settings)
@@ -800,7 +845,10 @@ def build_evaluation_paths(
             settings, agent_retriever, index.context_builder, trace_recorder=trace_recorder,
         )
     if {"adaptive_agent", "hybrid_agent"}.intersection(selected_paths):
-        tools = EvidenceTools(index.retriever, EvidenceNavigator(index.chunks, index.identity))
+        tools = EvidenceTools(
+            index.retriever, EvidenceNavigator(index.chunks, index.identity, source_names=index.snapshot.source_names),
+            entity_sources=_configured_entity_sources(settings),
+        )
         if "adaptive_agent" in selected_paths:
             adaptive_agent = _assemble_adaptive_service(
                 settings, tools, index.context_builder, trace_recorder=trace_recorder,
@@ -834,7 +882,7 @@ def build_rag_service(
     generator: GeneratorProtocol | None = None,
     trace_recorder: TraceRecorder | None = None,
 ) -> RAGService:
-    """Create the single official Exact Dense Top50 -> Learned Reranker -> Top8 pipeline (Settings defaults).
+    """按默认 Settings 装配 Milvus Dense Top50 → 学习式重排 → Top8 的正式 RAG 路径。
 
     ``retriever`` and ``generator`` are only for evaluation scripts to inject (to record the final Top-K, read
     Generator.last_diagnostics, or wrap the LLM client for rate limiting and raw-reply retention);
@@ -860,7 +908,51 @@ def build_rag_service(
     return RAGService(retriever, context_builder, generator, trace_recorder=trace_recorder)
 
 
-def build_evidence_navigator(settings: Settings) -> EvidenceNavigator:
+def _read_milvus_snapshot(settings: Settings, *, dimension: int | None = None) -> MilvusEvidenceSnapshot:
+    """从 active 指针绑定正文和向量的物理集合，装配后复查指针。"""
+    from evidenceflow.knowledge.milvus_index import build_milvus_snapshot, build_unmanaged_snapshot
+
+    try:
+        if not _lifecycle_governed(settings):
+            return build_unmanaged_snapshot(settings, resolve_active_collection(settings))
+        problems = require_lifecycle_consistency(settings)
+        if problems:
+            logger.warning("lifecycle pointer/flag divergence: %s", "; ".join(problems))
+        pointer = _load_lifecycle_state(settings).active
+        if resolve_active_collection(settings) != pointer.collection_name:
+            raise ActiveCollectionError("active index changed before the Milvus snapshot was read; retry the run")
+        snapshot = build_milvus_snapshot(settings, pointer, dimension=dimension)
+        _bind_identity_to_snapshot(settings, pointer.collection_name, snapshot.chunk_count, pointer)
+        return snapshot
+    except (MilvusSnapshotError, VectorStoreConfigurationError) as exc:
+        # API 启动沿用统一的索引不可用状态，不将底层连接异常泄漏到启动流程。
+        raise ActiveCollectionError(str(exc)) from exc
+
+
+def _build_milvus_retrieval(
+    settings: Settings, *, trace_recorder: TraceRecorder | None,
+) -> tuple[DenseRerankerRetriever | ClauseBranchRetriever, MilvusEvidenceSnapshot]:
+    """复用同一远端读对象完成 Dense、BM25 和证据回读，进程仅保留文档目录。"""
+    # 先核验集合与发布身份，配置错误不触发大模型加载。
+    snapshot = _read_milvus_snapshot(settings)
+    if snapshot.identity.index_signature is not None:
+        pointer = _load_lifecycle_state(settings).active
+        if pointer.collection_name != snapshot.identity.collection_name or pointer.index_signature != snapshot.identity.index_signature:
+            raise ActiveCollectionError("active index changed while assembling retrieval; retry the run")
+        manifest = load_manifest(pointer.manifest_path)
+        if manifest.pipeline.embedding_model != settings.embedding_model:
+            raise ActiveCollectionError("查询模型与发布索引的 embedding 模型不一致")
+    provider = BgeM3EmbeddingProvider(settings.embedding_model, device=settings.model_device)
+    if snapshot.embedding_dimension != expected_embedding_dimension(provider):
+        raise ActiveCollectionError("查询模型与 Milvus 向量维度不一致")
+    retriever = _assemble_retriever(
+        settings, provider, snapshot, snapshot.chunk_count, snapshot.list_documents(),
+        bounded_lexical=snapshot.search_lexical, trace_recorder=trace_recorder,
+    )
+    return retriever, snapshot
+
+
+def build_evidence_navigator(settings: Settings) -> SnapshotNavigator:
     """Read chunks from the serving collection for index-bound evidence navigation.
 
     This separate read-only entry point leaves the existing ask and agent assembly unchanged.
@@ -872,67 +964,30 @@ def build_evidence_navigator(settings: Settings) -> EvidenceNavigator:
     (PROJECT_SPEC §10.2).
     """
 
-    collection_name = resolve_active_collection(settings)
-    if _lifecycle_governed(settings):
-        # Bind the read to the active pointer before opening Chroma; staging and previous
-        # collections must never be substituted for the serving index.
-        active = _load_lifecycle_state(settings).active
-        if collection_name != active.collection_name:
-            raise ActiveCollectionError("active index changed while building evidence navigation")
-        store = _open_active_store(settings, collection_name)
-        identity = EvidenceIndexIdentity(
-            collection_name=collection_name,
-            index_signature=active.index_signature,
-            chunk_count=active.chunk_count,
-            governance="lifecycle_active",
-        )
-    else:
-        metadata = read_collection_metadata(settings.vector_db_path, collection_name)
-        if metadata is None or metadata.get("lifecycle") not in {None, "ACTIVE"}:
-            raise ActiveCollectionError(
-                f"Collection {collection_name!r} is missing or is not a serving index"
-            )
-        # Even without a lifecycle state file, navigation is read-only and does not create an
-        # empty collection when the configured name is wrong.
-        store = ChromaVectorStore(settings.vector_db_path, collection_name, create_if_missing=False)
-        identity = EvidenceIndexIdentity(
-            collection_name=collection_name,
-            index_signature=None,
-            chunk_count=store.count,
-            governance="settings_fallback",
-        )
+    return _read_milvus_snapshot(settings)
 
-    return EvidenceNavigator(list(store.iter_all_chunks()), identity)
+
+
+def _configured_entity_sources(settings: Settings) -> tuple[EntitySource, ...]:
+    """加载已登记的出处；证据工具会用当前快照验证每个实际使用的锚点。"""
+    path = settings.entity_source_catalog_path
+    if path is None:
+        return ()
+    try:
+        return TypeAdapter(tuple[EntitySource, ...]).validate_json(path.read_bytes())
+    except (OSError, ValidationError):
+        raise ValueError("无法读取或解析实体出处目录") from None
 
 
 def build_evidence_tools(
     settings: Settings, *, trace_recorder: TraceRecorder | None = None
 ) -> EvidenceTools:
-    """Assemble the read-only ``search`` / ``open`` tools over ONE read of the serving collection.
+    """装配同一发布版本的检索和导航，供一次问答的全部证据工具共用。"""
 
-    ``search`` and ``open`` must answer from the same index, otherwise a chunk found by ``search``
-    could be unopenable, or ``open`` could return a neighbour from a different index that happens to
-    share the collection name. So this function performs a single
-    ``iter_all_chunks_with_embeddings()`` read and builds *both* the production retriever and the
-    navigator from that one snapshot: the Exact index, BM25 and the navigator all see the same
-    chunks. The collection is opened once; the lifecycle pointer is read before and after that single
-    read only to prove the snapshot still belongs to the claimed index (a pointer that moved in
-    between is refused rather than mislabelled).
+    entity_sources = _configured_entity_sources(settings)
+    retriever, navigator = _build_milvus_retrieval(settings, trace_recorder=trace_recorder)
+    return EvidenceTools(retriever, navigator, entity_sources=entity_sources)
 
-    Unlike ``build_evidence_navigator`` this loads the embedding and reranker models, because
-    ``search`` is production retrieval. Like it, it never creates a collection, never writes, and
-    never falls back to another document or index. The Agent uses it through ``EvidenceTools``.
-    """
-
-    snapshot = _read_index_snapshot(settings, read_only=True, bind_identity=True)
-    identity = snapshot.identity
-    if identity is None:  # pragma: no cover - bind_identity=True always sets it
-        raise ActiveCollectionError("evidence tools require an index identity")
-    retriever = _build_retriever_from_snapshot(
-        settings, snapshot, trace_recorder=trace_recorder
-    )
-    navigator = EvidenceNavigator(snapshot.chunks, identity)
-    return EvidenceTools(retriever, navigator)
 
 
 def _assemble_agent_service(
@@ -980,7 +1035,7 @@ def build_agent_service(
 
     tools = build_evidence_tools(settings, trace_recorder=trace_recorder)
     return _assemble_adaptive_service(
-        settings, tools, build_context_builder(settings), trace_recorder=trace_recorder,
+        settings, tools, build_context_builder(settings), trace_recorder=trace_recorder, interpret_requests=True,
     )
 
 
@@ -990,9 +1045,18 @@ def _assemble_adaptive_service(
     context_builder: ContextBuilder,
     *,
     trace_recorder: TraceRecorder | None = None,
+    reuse_scored_clauses: bool = False,
+    interpret_requests: bool = False,
 ) -> AdaptiveAgentService:
-    """生产入口和同题评测共用预算映射与生成组件装配。"""
+    """共用预算与生成装配；只有显式实验调用启用已评分候选补答。"""
 
+    navigation = None
+    if settings.agent_navigation_policy == "autonomous":
+        from evidenceflow.agent.navigation import AutonomousNavigation
+
+        navigation = AutonomousNavigation(
+            _load_agent_wiki(settings, tools), request_window_tokens=settings.agent_autonomous_context_window_tokens,
+        )
     generator = build_generator(settings, trace_recorder=trace_recorder)
     decision_llm = build_llm_client(settings)
     return AdaptiveAgentService(
@@ -1002,8 +1066,37 @@ def _assemble_adaptive_service(
         decision_llm=decision_llm,
         trace_recorder=trace_recorder,
         targeted_evidence=settings.agent_adaptive_targeted_evidence,
+        part_review=settings.agent_adaptive_part_review,
+        section_read=settings.agent_adaptive_section_read,
+        navigation=navigation,
+        reuse_scored_clauses=reuse_scored_clauses,
+        interpret_requests=interpret_requests,
         **_adaptive_budget_options(settings),
     )
+
+
+def _load_agent_wiki(settings: Settings, tools: EvidenceTools):
+    """只加载与当前工具及发布指针一致的 Wiki；缺失或失效时保留原文导航。"""
+    from evidenceflow.knowledge.wiki import WikiNotebook, WikiPayload, WikiSource, WikiUnavailable, wiki_path
+
+    if not _lifecycle_governed(settings):
+        return None
+    pointer = _load_lifecycle_state(settings).active
+    if pointer is None:
+        return None
+    expected = WikiSource(knowledge_base_id=pointer.knowledge_base_id, database=settings.milvus_db_name,
+                          collection_name=pointer.collection_name, index_signature=pointer.index_signature)
+    if (tools.identity.collection_name != expected.collection_name
+            or tools.identity.index_signature != expected.index_signature):
+        return None
+    try:
+        path = wiki_path(settings.wiki_dir, expected.index_signature)
+        if not path.is_file():
+            return None
+        return WikiNotebook(WikiPayload.model_validate_json(path.read_bytes()), expected, tools)
+    except (OSError, ValidationError, WikiUnavailable) as exc:
+        logger.warning("Agent Wiki unavailable: %s", type(exc).__name__)
+        return None
 
 
 def _adaptive_budget_options(settings: Settings) -> dict[str, Any]:
@@ -1038,4 +1131,8 @@ def build_generator(
 ) -> Generator:
     """Production Generator assembly; like ``build_context_builder``, reused by stage diagnosis."""
 
-    return Generator(build_llm_client(settings), trace_recorder=trace_recorder)
+    return Generator(
+        build_llm_client(settings), trace_recorder=trace_recorder, result_review=settings.generation_result_review,
+        parts_review=settings.agent_adaptive_part_review,
+        verify_value_bindings=settings.generation_verify_value_bindings,
+    )

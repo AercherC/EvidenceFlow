@@ -10,12 +10,31 @@ dropped; k1 = 1.2, b = 0.75, idf = ln(1 + (N - df + 0.5) / (df + 0.5)); ties bre
 from __future__ import annotations
 
 import math
+from heapq import nsmallest
+from itertools import islice
 import re
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 
 _PUNCT = re.compile(r"^[\W_]+$", re.UNICODE)
+_CATALOG_TERMS = re.compile(r"[a-z0-9]{2,}|[\u3400-\u9fff]+")
+_CATALOG_STOP_WORDS = frozenset(
+    "the and a an to of is are was were this that what which how when why where did does do use uses used "
+    "for at by in on with it its they their paper study work our we as from has have can could".split()
+)
+
+
+def catalog_terms(text: str) -> list[str]:
+    """保留标题和摘要的实词。连续中文取双字词，用同规则匹配在线问题。"""
+    terms = []
+    for token in _CATALOG_TERMS.findall(text.casefold()):
+        if token.isascii():
+            if token not in _CATALOG_STOP_WORDS:
+                terms.append(token)
+        else:
+            terms.extend(token[index : index + 2] for index in range(len(token) - 1))
+    return terms
 
 
 def bm25_terms(pieces: Sequence[str]) -> list[str]:
@@ -64,7 +83,7 @@ class BM25Index:
         k1: float = 1.2,
         b: float = 0.75,
     ) -> None:
-        """Tokenize every document once; the index is read-only afterwards."""
+        """构建带固定 BM25 权重的倒排表，查询只累加包含查询词的文档。"""
 
         if not documents:
             raise ValueError("BM25Index needs at least one document")
@@ -72,17 +91,23 @@ class BM25Index:
         self._ids = tuple(sorted(documents))
         self._positions = {chunk_id: position for position, chunk_id in enumerate(self._ids)}
         self.k1, self.b = k1, b
-        self._tf = [Counter(terms(documents[chunk_id])) for chunk_id in self._ids]
-        self._lengths = [sum(tf.values()) for tf in self._tf]
-        self._average_length = sum(self._lengths) / len(self._lengths)
+        frequencies = [Counter(terms(documents[chunk_id])) for chunk_id in self._ids]
+        lengths = [sum(tf.values()) for tf in frequencies]
+        average_length = sum(lengths) / len(lengths) or 1.0
         document_frequency: Counter[str] = Counter()
-        for tf in self._tf:
+        for tf in frequencies:
             document_frequency.update(tf.keys())
         n = len(self._ids)
-        self._idf = {
+        idf = {
             term: math.log(1 + (n - df + 0.5) / (df + 0.5))
             for term, df in document_frequency.items()
         }
+        self._postings: dict[str, list[tuple[int, float]]] = {}
+        for position, (tf, length) in enumerate(zip(frequencies, lengths)):
+            norm = k1 * (1 - b + b * length / average_length)
+            for term, frequency in tf.items():
+                weight = idf[term] * frequency * (k1 + 1) / (frequency + norm)
+                self._postings.setdefault(term, []).append((position, weight))
 
     @property
     def size(self) -> int:
@@ -96,21 +121,18 @@ class BM25Index:
 
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise ValueError("top_k must be a positive integer")
-        query_terms = self._terms(query)
-        scored = []
-        positions = (
-            range(len(self._ids)) if allowed_ids is None else
-            (self._positions[chunk_id] for chunk_id in allowed_ids if chunk_id in self._positions)
-        )
-        for position in positions:
-            chunk_id, tf, length = self._ids[position], self._tf[position], self._lengths[position]
-            score = 0.0
-            norm = self.k1 * (1 - self.b + self.b * length / self._average_length)
-            for term in query_terms:
-                frequency = tf.get(term, 0)
-                if frequency:
-                    score += self._idf[term] * frequency * (self.k1 + 1) / (frequency + norm)
-            if score > 0 or not positive_only:
-                scored.append((score, chunk_id))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [chunk_id for _, chunk_id in scored[:top_k]]
+        allowed = None if allowed_ids is None else {
+            self._positions[cid] for cid in allowed_ids if cid in self._positions
+        }
+        scores: dict[int, float] = {}
+        # 保留查询词的累加顺序和重复次数，避免重构改变同分边界。
+        for term in self._terms(query):
+            for position, weight in self._postings.get(term, ()):
+                if allowed is None or position in allowed:
+                    scores[position] = scores.get(position, 0.0) + weight
+        positions = nsmallest(top_k, scores, key=lambda pos: (-scores[pos], pos))
+        if not positive_only and len(positions) < top_k:
+            # 历史调用允许零分补位；正分检索不扫描无关文档。
+            eligible = range(len(self._ids)) if allowed is None else sorted(allowed)
+            positions.extend(islice((pos for pos in eligible if pos not in scores), top_k - len(positions)))
+        return [self._ids[position] for position in positions]

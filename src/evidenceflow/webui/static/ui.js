@@ -119,9 +119,15 @@ export async function request(path, options) {
   const fields = Array.isArray(problem?.detail) ? problem.detail : [];
   if (path === "/api/ask" && response.status === 422 && fields.some((field) =>
     field?.type === "extra_forbidden" &&
-      ["document_id", "thread_id", "turn_id", "settings", "force_search"].includes(field.loc?.at(-1))
+      ["document_id", "thread_id", "turn_id", "settings", "force_search", "model_options"].includes(field.loc?.at(-1))
   )) {
     throw new Error("当前 WebUI 后端版本较旧（HTTP 422）。请重启 WebUI 服务后重新提问。");
+  }
+  // 将问答准入的稳定错误码翻译为工作台提示。
+  if (path === "/api/ask" && response.status === 503) {
+    if (problem.detail === "capacity_exceeded") throw new Error("问答队列已满，请稍后重试。");
+    if (problem.detail === "queue_timeout") throw new Error("等待问答执行超时，请重试。");
+    if (problem.detail === "coordination_unavailable") throw new Error("问答并发协调暂不可用，请稍后重试。");
   }
   const message = typeof problem?.detail === "string" ? problem.detail : "请求未完成，请重试。";
   throw new Error(`HTTP ${response.status} · ${message}`);
@@ -131,9 +137,24 @@ export async function json(path, options) {
   return (await request(path, options)).json();
 }
 
-export async function askStream(payload, onFrame) {
+export async function askStream(payload, onFrame, resumeId = null) {
+  let runId = resumeId;
+  const receive = (type, data) => {
+    if (type === "start") runId = data.run_id;
+    onFrame(type, data);
+  };
+  const subscribe = () => request("/api/runs/" + encodeURIComponent(runId) + "/events");
+  try {
+    return await readAskStream(await (runId ? subscribe() : request("/api/ask", postJSON(payload))), receive);
+  } catch (error) {
+    // 拿到运行标识后，重连只订阅现有任务，不重新提交模型请求。
+    if (!runId || resumeId) throw error;
+    return readAskStream(await subscribe(), receive);
+  }
+}
+
+async function readAskStream(response, onFrame) {
   // 一个网络分片可能包含半帧或多帧，UTF-8 解码和 SSE 分帧各自跨分片保留状态。
-  const response = await request("/api/ask", postJSON(payload));
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   try {

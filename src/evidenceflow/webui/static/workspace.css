@@ -455,6 +455,9 @@ ul, dl, dd { margin: 0; }
   color: var(--ink);
 }
 .composer-controls, .composer-caption { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.composer-models { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 7px; }
+.composer-models[hidden] { display: none; }
+.composer-models select { max-width: 100%; background: transparent; color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 12px; }
 .corpus-button {
   display: inline-flex;
   align-items: center;
@@ -533,21 +536,26 @@ kbd { font: inherit; border: 1px solid #dbe4db; border-radius: 4px; background: 
   font-weight: 700;
 }
 .citation-chip:hover { background: #d7eddf; border-color: #92c3a7; }
-.run-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.run-progress {
   border: 1px solid var(--line);
-  background: #f3f7f2;
-  padding: 6px 9px;
-  border-radius: 8px;
-  color: var(--secondary);
-  font-size: 12px;
-  margin: 0 0 9px;
+  border-radius: 10px;
+  background: var(--canvas);
+  margin: 0 0 12px;
 }
-.run-summary:hover { border-color: #abcbb7; background: var(--accent-tint); }
-.run-summary small { color: var(--muted); font-size: inherit; }
+.run-progress > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.run-progress > summary:hover { color: var(--accent-dark); }
+.run-progress-status { margin-inline-start: 8px; color: var(--muted); font-size: 11px; }
+.run-progress-steps { padding: 3px 12px 7px; }
+.run-progress-steps > p { margin: 0 0 4px; }
+.run-progress-steps .timeline > li:last-child { padding-bottom: 0; }
+.run-progress > .quiet-button { margin: 0 8px 6px; }
 .message-error { color: var(--warning); overflow-wrap: anywhere; }
+.answer-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .evidence-pane {
   min-width: 0;

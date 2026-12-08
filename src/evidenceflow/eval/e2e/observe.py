@@ -23,7 +23,7 @@ from evidenceflow.eval.e2e.diagnosis import (
     ObservedChunk,
 )
 from evidenceflow.eval.e2e.step0 import CaseRerankScores, score_pool
-from evidenceflow.generation import GenerationContractError
+from evidenceflow.generation import GenerationContractError, Generator
 from evidenceflow.llm import LLMRequestError
 from evidenceflow.retrieval.clause_branch import ClauseBranchRetriever
 from evidenceflow.retrieval.reranker import DenseRerankerRetriever
@@ -49,8 +49,7 @@ def observe_case(
 ) -> tuple[E2EObservation, CaseRerankScores | None]:
     """Run one case in the ``RAGService.answer`` stage order and keep every stage's result.
 
-    The final Top-K takes the first K items of the production retriever's returned ordering.
-    子句检索从同一次调用的 trace 读取实际参与打分的候选，融合结果单独记录。
+    检索调用使用真实 Top-K。实际候选与完整排名来自本次打分，避免观测改变检索分支。
 
     With ``rerank_depth`` the Dense Top-``rerank_depth`` is also scored once by the same scorer,
     after the online call, so the online result is never affected by the extra pass; those scores
@@ -58,40 +57,46 @@ def observe_case(
     """
 
     query = case.query
+    # 离线观察与普通 RAG 使用同一份来源和题项计划，保留额外的全库 Dense 排名用于归因。
+    plan = retriever.plan_query(query) if isinstance(retriever, ClauseBranchRetriever) else None
+    search_query = plan.search_query if plan is not None else query
     pool_k = retriever.candidate_pool_k
-    final_top_k = (
-        retriever.top_k_for_query(query)
-        if isinstance(retriever, ClauseBranchRetriever)
-        else retriever.final_top_k
-    )
-    dense = retriever.dense_retriever.retrieve(query, top_k=max(depth, pool_k))
-    recorder = RunTraceRecorder()
+    final_top_k = retriever.top_k_for_plan(plan) if plan is not None else retriever.final_top_k
+    dense = retriever.dense_retriever.retrieve(search_query, top_k=max(depth, pool_k))
+    recorder = RunTraceRecorder(full_ranking=True)
     recorder.start_run(query)
     with trace_scope(recorder):
-        reranked = retriever.retrieve(query, top_k=max(final_top_k, retriever.reranker_input_k))
-    # 子句路径的各分支均完整打分，保留所有分支候选。基础路径请求的是全部重排结果。
+        reranked = (retriever.retrieve_plan(plan).hits if plan is not None
+                    else retriever.retrieve(query, top_k=final_top_k))
+    ranking = None
     candidates = None
     for event in recorder.events:
         if event.name == "retrieval.branch.completed":
-            by_id = {
+            candidates = list({
                 item["chunk_id"]: item
                 for branch in event.payload["branches"]
                 for item in branch["ranking"]
-            }
-            candidates = list(by_id.values())
+            }.values())
+            ranking = event.payload.get("ranking")
         elif event.name == "rerank.completed" and isinstance(
             retriever, (DenseRerankerRetriever, ClauseBranchRetriever)
         ):
-            candidates = [
-                ObservedChunk(chunk_id=item.chunk.chunk_id, document_id=item.chunk.document_id)
-                for item in reranked
-            ]
+            ranking = event.payload.get("ranking")
+            candidates = ranking
     final = reranked[:final_top_k]
     context = context_builder.build(final)
     # 子句分支可把全局 Dense Top-K 外的证据送入最终排序；保留这些真实返回项的文档身份，
     # 供归因时区分“全局 Dense 未覆盖”与“生产检索确实找到了”。
     dense_candidates = {item.chunk.chunk_id for item in dense[:pool_k]}
-    outside_dense = [item.chunk for item in reranked if item.chunk.chunk_id not in dense_candidates]
+    known = {item.chunk.chunk_id: item.chunk for item in [*dense, *reranked]}
+    if ranking is None:
+        ranking = [{"chunk_id": item.chunk.chunk_id, "document_id": item.chunk.document_id} for item in reranked]
+    outside_dense = []
+    for item in ranking:
+        chunk_id = item["chunk_id"]
+        if chunk_id not in dense_candidates:
+            chunk = known.get(chunk_id)
+            outside_dense.append(ObservedChunk(**item, heading_path=chunk.metadata.get("heading_path") if chunk else None))
     record = {
         "case_id": case.case_id,
         "collection_name": collection_name,
@@ -106,40 +111,35 @@ def observe_case(
             for item in dense
         ],
         "candidate_pool_k": pool_k,
-        "reranked_pool": [item.chunk.chunk_id for item in reranked],
+        "reranked_pool": [item["chunk_id"] for item in ranking],
         "rerank_candidates": candidates,
-        "reranked_outside_dense": [
-            ObservedChunk(
-                chunk_id=chunk.chunk_id,
-                document_id=chunk.document_id,
-                heading_path=chunk.metadata.get("heading_path"),
-            )
-            for chunk in outside_dense
-        ],
+        "reranked_outside_dense": outside_dense,
         "final_top_k": final_top_k,
         "context_chunk_ids": [entry.chunk_id for entry in context.entries],
         "generation_ran": not retrieval_only,
     }
-    scores = None if rerank_depth is None else _score_depth(case.case_id, retriever, query, dense, rerank_depth)
+    scores = None if rerank_depth is None else _score_depth(case.case_id, retriever, search_query, dense, rerank_depth)
     if retrieval_only:
         return E2EObservation(**record), scores
     started = time.perf_counter()
     try:
-        generated = generator.generate(query, context)
+        # 与单轮 RAG 对齐，引用失败的修复调用也须纳入评测成本。
+        generated = (generator.generate(query, context, plan=plan)
+                     if isinstance(generator, Generator) else generator.generate(query, context))
         answer = assemble_rag_answer(
             query=query, generated_answer=generated, built_context=context, retrieved_chunks=final
         )
     except RECORDED_ERRORS as exc:
-        cost = generation_cost(generator, time.perf_counter() - started)
-        return E2EObservation(**record, error_type=type(exc).__name__, generation_cost=cost), scores
-    observation = E2EObservation(
-        **record,
-        status=answer.status,
-        answer=answer.answer,
-        source_chunk_ids=[source.chunk_id for source in answer.sources],
-        generation_cost=generation_cost(generator, time.perf_counter() - started),
-    )
-    return observation, scores
+        record["error_type"] = type(exc).__name__
+    else:
+        record.update(status=answer.status, clarification_required=answer.clarification_required,
+                      unverified_parts=answer.unverified_parts,
+                      answer=answer.answer, source_chunk_ids=[source.chunk_id for source in answer.sources])
+    if isinstance(generator, Generator):
+        # 单项白名单可能隐藏原文，即使引文校验失败也沿用实际请求的块编号。
+        record["context_chunk_ids"] = list(generator.last_diagnostics["visible_chunk_ids"])
+    cost = generation_cost(generator, time.perf_counter() - started)
+    return E2EObservation(**record, generation_cost=cost), scores
 
 
 def _score_depth(case_id: str, retriever, query: str, dense, rerank_depth: int) -> CaseRerankScores:
@@ -188,4 +188,8 @@ def observation_line(observation: E2EObservation) -> str:
     lines are the same as before the field existed."""
 
     exclude = {"generation_cost"} if observation.generation_cost is None else set()
+    if not observation.clarification_required:
+        exclude.add("clarification_required")
+    if not observation.unverified_parts:
+        exclude.add("unverified_parts")
     return json.dumps(observation.model_dump(mode="json", exclude=exclude), ensure_ascii=False, sort_keys=True)

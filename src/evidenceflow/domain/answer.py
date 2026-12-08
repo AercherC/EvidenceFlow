@@ -49,9 +49,12 @@ class RAGAnswer(BaseModel):
 
     query: str = Field(min_length=1, description="原始用户查询。")
     status: AnswerStatus = Field(
-        description="回答状态：answered 表示有证据回答，insufficient_context 表示知识库证据不足（拒答）。"
+        description="answered 表示已回答；insufficient_context 下用 clarification_required 区分澄清和缺证。"
     )
+    clarification_required: bool = Field(default=False, description="等待用户明确所指对象或实验条件；该标志不代表语义已独立核验。")
     answer: str = Field(description="LLM 基于 Context 生成的回答文本。")
+    missing_parts: tuple[int, ...] | None = Field(default=None, description="缺项序号。None 表示未逐项检查。")
+    unverified_parts: tuple[int, ...] = Field(default=(), description="本轮未完成核验的题号，从 1 开始，与已判缺证的项分开。")
     sources: list[SourceReference] = Field(
         description="仅包含最终回答中实际出现标签所对应的来源。"
     )

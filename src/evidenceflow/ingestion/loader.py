@@ -7,6 +7,7 @@ from typing import Literal
 import pymupdf
 
 from evidenceflow.domain.document import Document, DocumentSegment
+from evidenceflow.domain.grounding import quote_in_source
 from evidenceflow.domain.ids import build_content_hash, build_document_id
 
 FileType = Literal["pdf", "md", "txt"]
@@ -46,15 +47,18 @@ def _resolve_source_path(path: Path, ingestion_root: Path) -> tuple[Path, str]:
     return resolved_path, normalized_relative_path
 
 
-def _load_pdf(file_bytes: bytes) -> tuple[list[DocumentSegment], dict[str, int]]:
-    """从用于计算源文件哈希的同一份 bytes 解析 PDF，保留实际页码。"""
+def _load_pdf(file_bytes: bytes) -> tuple[list[DocumentSegment], dict[str, int | str]]:
+    """从源文件字节提取正文与页码，只登记能在首页核对的内嵌标题。"""
 
     segments: list[DocumentSegment] = []
     # Windows 上损坏的 PDF 也不能留下阻止撤回上传的文件句柄。
     with pymupdf.open(stream=file_bytes, filetype="pdf") as pdf:
-        page_count = pdf.page_count
+        metadata: dict[str, int | str] = {"page_count": pdf.page_count}
+        title = " ".join(unicodedata.normalize("NFC", (pdf.metadata or {}).get("title") or "").split())
         for page_index, page in enumerate(pdf):
             content = page.get_text()
+            if page_index == 0 and title and quote_in_source(title, content):
+                metadata["title"] = title
             # Empty pages produce no Segment, but page_index is never renumbered, so a later page
             # with text still keeps its true page number from the original PDF.
             if not content.strip():
@@ -71,7 +75,7 @@ def _load_pdf(file_bytes: bytes) -> tuple[list[DocumentSegment], dict[str, int]]
     # yield an empty document.
     if not segments:
         raise ValueError("PDF contains no extractable text")
-    return segments, {"page_count": page_count}
+    return segments, metadata
 
 
 def _load_utf8_text(file_bytes: bytes) -> list[DocumentSegment]:
@@ -110,7 +114,7 @@ def load_document(path: Path, ingestion_root: Path) -> Document:
     file_bytes = source_path.read_bytes()
     content_hash = build_content_hash(file_bytes)
 
-    metadata: dict[str, int] = {"file_size": len(file_bytes)}
+    metadata: dict[str, int | str] = {"file_size": len(file_bytes)}
     if file_type == "pdf":
         segments, pdf_metadata = _load_pdf(file_bytes)
         metadata.update(pdf_metadata)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""A4: delete the confirmed orphan collections through the Chroma API; dry-run by default,
+"""A4: delete the confirmed orphan collections through the Milvus API; dry-run by default,
 only ``--execute`` really deletes.
 
 Safety constraints:
@@ -16,17 +16,17 @@ Safety constraints:
   export the after JSON;
 - refuse to run (exit code 2) when the output files this run would write (before; plus
   after under ``--execute``) already exist, so the A4 audit record is never overwritten;
-  the check happens before connecting to Chroma. Pass ``--overwrite`` explicitly to
+  the check happens before connecting to Milvus. Pass ``--overwrite`` explicitly to
   replace them.
 
 Usage:
 
-    python scripts/prune_chroma_collections.py            # dry-run: only export before and list the names that would be deleted
-    python scripts/prune_chroma_collections.py --execute  # really delete, then export after
+    python scripts/prune_collections.py            # dry-run: only export before and list the names that would be deleted
+    python scripts/prune_collections.py --execute  # really delete, then export after
 
-Exit codes: 0 = success (dry-run, or deletion completed); 1 = a Chroma operation failed;
+Exit codes: 0 = success (dry-run, or deletion completed); 1 = a Milvus operation failed;
 2 = refused to run (output file already exists and ``--overwrite`` was not passed, a
-protection conflict, or the state file is unreadable); in that case Chroma was never
+protection conflict, or the state file is unreadable); in that case Milvus was never
 connected and nothing was changed.
 """
 
@@ -65,8 +65,8 @@ FORBIDDEN_TO_DELETE: tuple[str, ...] = (
 # defence when editing the code).
 assert not set(ALLOWED_TO_DELETE) & set(FORBIDDEN_TO_DELETE), "allowlist overlaps hardcoded forbidden list"
 
-DEFAULT_BEFORE = ROOT / "artifacts/stage_a/A4_chroma_before.json"
-DEFAULT_AFTER = ROOT / "artifacts/stage_a/A4_chroma_after.json"
+DEFAULT_BEFORE = ROOT / "artifacts/stage_a/milvus_before.json"
+DEFAULT_AFTER = ROOT / "artifacts/stage_a/milvus_after.json"
 
 
 class PruneRefused(RuntimeError):
@@ -115,17 +115,14 @@ def check_allowlist(allowed: tuple[str, ...], forbidden: set[str]) -> None:
 def export_collections(client: Any) -> list[dict[str, Any]]:
     """Export name / id / count / metadata of every collection, sorted by name to keep the output deterministic."""
 
+    from evidenceflow.storage.milvus import list_collections, collection_metadata, physical_collection_name
     rows = []
-    for collection in client.list_collections():
-        rows.append(
-            {
-                "name": collection.name,
-                "id": str(collection.id),
-                "count": collection.count(),
-                "metadata": dict(collection.metadata or {}),
-            }
-        )
-    return sorted(rows, key=lambda row: row["name"])
+    for name in sorted(list_collections(client)):
+        physical = physical_collection_name(name)
+        count = client.query(physical, filter="", output_fields=["count(*)"], consistency_level="Strong")[0]["count(*)"]
+        rows.append({"name": name, "id": physical, "count": count, "metadata": collection_metadata(client, name)})
+    return rows
+
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -135,7 +132,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _snapshot(db_path: Path, collections: list[dict[str, Any]], stage: str) -> dict[str, Any]:
+def _snapshot(db_path: str, collections: list[dict[str, Any]], stage: str) -> dict[str, Any]:
     return {
         "stage": stage,
         "db_path": str(db_path),
@@ -146,7 +143,7 @@ def _snapshot(db_path: Path, collections: list[dict[str, Any]], stage: str) -> d
 
 
 def prune(
-    db_path: Path,
+    db_path: str,
     state_path: Path,
     *,
     execute: bool,
@@ -156,7 +153,7 @@ def prune(
 ) -> dict[str, Any]:
     """Run one cleanup (or dry-run) and return the summary; raise ``PruneRefused`` without deleting anything on a protection conflict."""
 
-    # Run every protection check before connecting to Chroma, so the refusal path never opens the
+    # Run every protection check before connecting to Milvus, so the refusal path never opens the
     # store.
     # The output-overwrite check covers only the files this run writes: dry-run writes before only,
     # --execute also writes after.
@@ -164,9 +161,9 @@ def prune(
     forbidden = forbidden_names(state_path)
     check_allowlist(ALLOWED_TO_DELETE, forbidden)
 
-    import chromadb
+    from evidenceflow.storage.milvus import connect_store, physical_collection_name
 
-    client = chromadb.PersistentClient(path=str(db_path))
+    client = connect_store(db_path)
     before = export_collections(client)
     _write_json(before_output, _snapshot(db_path, before, "before"))
     existing = {row["name"] for row in before}
@@ -190,7 +187,7 @@ def prune(
         # logic above.
         if name in forbidden:
             raise PruneRefused(f"refusing to delete protected collection {name!r}")
-        client.delete_collection(name)
+        client.drop_collection(physical_collection_name(name))
         summary["deleted"].append(name)
     after = export_collections(client)
     _write_json(after_output, _snapshot(db_path, after, "after"))
@@ -202,7 +199,7 @@ def prune(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--execute", action="store_true", help="真正删除（默认 dry-run，只导出并列出将删除的名字）")
-    parser.add_argument("--db-path", type=Path, default=None, help="Chroma 持久化目录（默认 Settings.vector_db_path）")
+    parser.add_argument("--uri", default=None, help="Milvus 服务地址（默认 Settings.milvus_uri）")
     parser.add_argument("--state-path", type=Path, default=None, help="lifecycle 状态文件（默认 Settings.index_state_path）")
     parser.add_argument("--before-output", type=Path, default=DEFAULT_BEFORE)
     parser.add_argument("--after-output", type=Path, default=DEFAULT_AFTER)
@@ -214,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings()
-    db_path = args.db_path or Path(settings.vector_db_path)
+    db_path = args.uri or settings.milvus_uri
     state_path = args.state_path or Path(settings.index_state_path)
     try:
         summary = prune(
@@ -228,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     except PruneRefused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:  # noqa: BLE001 - Chroma failures are reported uniformly as one line
+    except Exception as exc:  # noqa: BLE001 - Milvus failures are reported uniformly as one line
         print(f"FAILED: {type(exc).__name__}: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2))

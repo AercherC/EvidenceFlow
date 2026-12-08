@@ -1,0 +1,312 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "EvidenceFlow 项目架构与数据流",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1360,
+      650
+    ]
+  },
+  "components": [
+    {
+      "id": "pdf",
+      "type": "external",
+      "label": "论文 PDF",
+      "sublabel": "WebUI 上传 · CLI 批量入库",
+      "pos": [
+        38,
+        56
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "parse",
+      "type": "backend",
+      "label": "解析与切块",
+      "sublabel": "PyMuPDF · 物理页 · 章节 · 表格",
+      "pos": [
+        376,
+        56
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "publish",
+      "type": "backend",
+      "label": "候选索引与发布",
+      "sublabel": "BGE-M3 · STAGING · active 指针",
+      "pos": [
+        714,
+        56
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "label": "Milvus 文献快照",
+      "sublabel": "向量 · BM25 · 原文 · 定位信息",
+      "pos": [
+        1052,
+        56
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "entry",
+      "type": "frontend",
+      "label": "WebUI · HTTP API · CLI",
+      "sublabel": "问答 · 原文查看 · 任务控制",
+      "pos": [
+        38,
+        246
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "wiki",
+      "type": "database",
+      "label": "Wiki 文献导航",
+      "sublabel": "派生卡片 · 原文锚点 · 版本签名",
+      "pos": [376, 151],
+      "size": [218, 66]
+    },
+    {
+      "id": "agent",
+      "type": "backend",
+      "label": "证据 Agent",
+      "sublabel": "意图理解 · 来源绑定 · 工具循环",
+      "pos": [
+        376,
+        246
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "tools",
+      "type": "backend",
+      "label": "检索与原文回读",
+      "sublabel": "分支召回 · BGE 重排 · 页 / 表",
+      "pos": [
+        714,
+        246
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "context",
+      "type": "backend",
+      "label": "Context 与生成",
+      "sublabel": "证据装包 · 问答 · 文献改写",
+      "pos": [
+        1052,
+        246
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "memory",
+      "type": "database",
+      "label": "会话检查点",
+      "sublabel": "LangGraph · SQLite",
+      "pos": [
+        38,
+        451
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "stream",
+      "type": "messagebus",
+      "label": "WebUI SSE",
+      "sublabel": "流程进度 · 答文预览 · 最终结果",
+      "pos": [
+        376,
+        451
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "cite",
+      "type": "backend",
+      "label": "引用校验",
+      "sublabel": "沿原始快照核对来源身份",
+      "pos": [
+        714,
+        451
+      ],
+      "size": [
+        218,
+        78
+      ]
+    },
+    {
+      "id": "model",
+      "type": "external",
+      "label": "模型服务",
+      "sublabel": "DeepSeek / OpenAI 兼容接口",
+      "pos": [
+        1052,
+        451
+      ],
+      "size": [
+        218,
+        78
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "pdf",
+      "to": "parse",
+      "label": "抽取原文",
+      "variant": "emphasis"
+    },
+    {
+      "from": "parse",
+      "to": "publish",
+      "label": "结构化块",
+      "variant": "emphasis"
+    },
+    {
+      "from": "publish",
+      "to": "store",
+      "label": "核验后发布",
+      "variant": "emphasis"
+    },
+    {
+      "from": "publish",
+      "to": "wiki",
+      "label": "绑定 active 版本",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "right",
+      "labelAt": [705, 168]
+    },
+    {
+      "from": "wiki",
+      "to": "agent",
+      "label": "自主模式定位",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [549, 233]
+    },
+    {
+      "from": "entry",
+      "to": "agent",
+      "label": "用户请求",
+      "variant": "emphasis"
+    },
+    {
+      "from": "agent",
+      "to": "tools",
+      "label": "搜索 / 锚点回读",
+      "variant": "emphasis"
+    },
+    {
+      "from": "tools",
+      "to": "context",
+      "label": "同版原文",
+      "variant": "emphasis"
+    },
+    {
+      "from": "tools",
+      "to": "store",
+      "label": "按范围读取",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "from": "entry",
+      "to": "memory",
+      "label": "恢复会话",
+      "labelAt": [147, 378]
+    },
+    {
+      "from": "context",
+      "to": "model",
+      "label": "生成请求 / 文本增量",
+      "labelAt": [1161, 419]
+    },
+    {
+      "from": "context",
+      "to": "cite",
+      "label": "完整答文"
+    },
+    {
+      "from": "cite",
+      "to": "stream",
+      "label": "提交终态"
+    },
+    {
+      "from": "agent",
+      "to": "stream",
+      "label": "进度事件",
+      "labelAt": [485, 392],
+      "variant": "dashed"
+    },
+    {
+      "from": "stream",
+      "to": "entry",
+      "label": "刷新页面",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "来源与 Wiki",
+      "items": [
+        "模型拆出事实目标和论文范围。Wiki 独立核验并发布，同版卡片在自主模式定位原文。"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "文献改写",
+      "items": [
+        "核对原稿与支持摘录，再编辑正文。用户明确要求补充时才传对应摘录。"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "答文显示",
+      "items": [
+        "正文增量直达 SSE，校验后提交正式答文。HTTP API 与 CLI 返回最终结果。"
+      ]
+    }
+  ]
+}

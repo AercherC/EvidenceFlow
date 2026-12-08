@@ -148,18 +148,32 @@ def map_source_to_chunks(alternative, document, chunks, validation):
         positions = _positions(full_source, compact)
         relevant = [(p, p + len(compact), chunk.chunk_id) for p in positions
                     if p < end and p + len(compact) > start]
+        alignment = "whole_chunk"
         # Only a unique whole-chunk alignment may prove the fragment through its interval;
         # overlapping chunks are distinct legitimate alternatives.
         if len(positions) == 1:
             intervals.extend(relevant)
         elif proof_unique and proof and proof in compact:
             intervals.append((start, end, chunk.chunk_id))
+            alignment = "unique_context_proof"
         else:
-            continue
+            # 结构化表体会改变文字顺序；空行后保留的完整表注仍是原文。
+            # 必须在整份来源中唯一匹配完整表注，不能仅凭短锚点或表号映射。
+            caption = chunk.content.partition("\n\n")[2] if chunk.metadata.get("table_id") else ""
+            if not re.match(r"(?:table|tab\.)\s*\d+\b", caption.strip(), re.I):
+                continue
+            compact_caption = _compact(normalize_mapping(caption, rules))
+            caption_positions = _positions(full_source, compact_caption)
+            if len(caption_positions) != 1:
+                continue
+            position = caption_positions[0]
+            relevant = [(position, position + len(compact_caption), chunk.chunk_id)] if position < end and position + len(compact_caption) > start else []
+            intervals.extend(relevant)
+            alignment = "unique_original_table_caption"
         if relevant or (proof_unique and proof in compact):
             trace.append({"chunk_id": chunk.chunk_id, "raw_text": chunk.content,
                           "normalized_text": content, "rules": rules,
-                          "alignment": "whole_chunk" if len(positions) == 1 else "unique_context_proof"})
+                          "alignment": alignment})
     complete = [[cid] for a, b, cid in intervals if a <= start and b >= end]
     if complete:
         return "FULLY_MAPPED", complete, trace

@@ -16,9 +16,10 @@ from evidenceflow.config import Settings
 from evidenceflow.domain.index_quality import QualityGateResult, verify_quality_report
 from evidenceflow.knowledge import (
     BuildJobStore,
-    ChromaFlagWriter,
+    MilvusFlagWriter,
     IndexLifecycle,
     IndexPointer,
+    KnowledgeBaseManifest,
     LifecycleState,
     PipelineIdentity,
     SourceRecord,
@@ -35,6 +36,7 @@ from evidenceflow.knowledge import (
 )
 from evidenceflow.knowledge.job import BuildJobStatus
 from evidenceflow.knowledge.lifecycle import CollectionReader
+from evidenceflow.knowledge.manifest import apply_source_catalog
 
 # BGE-M3 Dense vector dimension; the same value as runtime.EMBEDDING_DIMENSION (runtime is not
 # imported here, to avoid pulling in the model dependencies).
@@ -111,7 +113,7 @@ class Observed:
 
 @dataclass
 class StagingPorts:
-    """Every contact point between the script and the outside world (disk, Chroma, models); tests replace the whole set with Fakes."""
+    """Every contact point between the script and the outside world (disk, Milvus, models); tests replace the whole set with Fakes."""
 
     scan_sources: Callable[[], list[SourceRecord]]
     list_collections: Callable[[], set[str]]
@@ -164,21 +166,6 @@ def discard_staging_collection(
     return lifecycle.discard_staging()
 
 
-def mark_collection_lifecycle(client: Any, collection_name: str, lifecycle: str) -> None:
-    """Rewrite the lifecycle flag in the collection metadata through the Chroma API, keeping every other
-    business metadata field unchanged.
-
-    Thin adapter over ``evidenceflow.knowledge.lifecycle.make_chroma_flag_writer`` so the metadata
-    rewrite lives in one place: ``IndexLifecycle`` owns the flags for every transition (staging,
-    activate, rollback), and this helper only exists for the legacy ``--activate`` path of this
-    script and its tests.
-    """
-
-    from evidenceflow.knowledge.lifecycle import ChromaFlagWriter
-
-    ChromaFlagWriter(client)(collection_name, lifecycle)
-
-
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     """Match the project's write_json: UTF-8, non-ASCII characters left unescaped, keys sorted."""
 
@@ -208,6 +195,7 @@ def run_staging_build(
     expected_active: IndexPointer | None = None,
     manifest_name: str | None = None,
     activate_after_write: bool = False,
+    pipeline: PipelineIdentity | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """构建候选索引并将结果写入 job_dir，返回退出码及摘要。
 
@@ -217,6 +205,7 @@ def run_staging_build(
     是否为 ``passed``。未提供报告或报告不合格时拒绝激活，staging collection 与指针原样保留。
     ``quality_report_path`` 在给了 ``--activate`` 时必填；不给 ``--activate`` 时忽略。
     activate_after_write 是本地 WebUI 的增量入库模式，以同一任务写入的完整快照直接提交。
+    pipeline 允许目录刷新沿用被复制索引的解析、切块和向量身份。
     """
 
     if (activate or activate_after_write) and discard_after_validate:
@@ -245,7 +234,7 @@ def run_staging_build(
         )
 
     sources = ports.scan_sources()
-    pipeline: PipelineIdentity = current_pipeline_from_settings(settings)
+    pipeline = pipeline or current_pipeline_from_settings(settings)
     if activate_after_write:
         # 新 PDF 使用当前解析器，旧片段绑定其真实来源，即使新旧解析器版本不同也可追溯。
         pipeline = PipelineIdentity.model_validate({
@@ -376,10 +365,11 @@ def run_staging_build(
     if activate or activate_after_write:
         # 使用本次构建的实测结果提交，只切一次指针，旧索引成为回滚版本。
         activated = measured
+        relative_manifest = _repo_relative(manifest_path, repo_root)
         save_manifest(manifest_path, activated.with_index_state(status="ACTIVE"))
         # activate() writes the Collection flags itself (staging -> ACTIVE, old active -> PREVIOUS)
         # before switching the pointer, so the pointer never names a collection that runtime rejects.
-        lifecycle.activate(activated, report, manifest_path=_repo_relative(manifest_path, repo_root))
+        lifecycle.activate(activated, report, manifest_path=relative_manifest)
         job_store.save(job.transition("ACTIVATED"))
         summary["actions"].append("activated")
         summary["outcome"] = "ACTIVATED"
@@ -407,12 +397,12 @@ def run_staging_build(
 
 
 def _open_collection_port(settings: Settings):
-    """懒加载只读 collection 端口，避免脚本导入时就加载 Chroma 依赖。"""
+    """懒加载只读 collection 端口，避免脚本导入时就加载 Milvus 依赖。"""
 
-    from evidenceflow.storage import ChromaVectorStore
+    from evidenceflow.storage import MilvusVectorStore
 
-    return lambda name: ChromaVectorStore(
-        settings.vector_db_path, name, create_if_missing=False
+    return lambda name: MilvusVectorStore(
+        settings, name, create_if_missing=False
     )
 
 
@@ -565,24 +555,64 @@ def verify_quality_report_for_activation(
     )
 
 
+def _curated_sources(sources: list[SourceRecord], root: Path) -> list[SourceRecord]:
+    """在登记候选前确认人工目录可读，避免格式错误进入发布流程。"""
+    try:
+        return apply_source_catalog(sources, root)
+    except ValueError as exc:
+        raise StagingBuildRefused(str(exc)) from exc
+
+
+def refresh_source_catalog(
+    settings: Settings, active: IndexPointer,
+) -> tuple[KnowledgeBaseManifest, list[SourceRecord]]:
+    """先登记经核验的名称与摘要，再从原版本 PDF 补缺失标题。"""
+    from evidenceflow.ingestion.loader import load_document
+
+    try:
+        manifest = load_manifest(active.manifest_path)
+    except (OSError, ValueError) as exc:
+        raise StagingBuildRefused("无法读取正式索引的来源清单") from exc
+    if IndexPointer.from_manifest(manifest, status=active.status, manifest_path=active.manifest_path) != active:
+        raise StagingBuildRefused("正式索引的来源清单与指针不一致")
+
+    root = Path(settings.source_docs_path)
+    sources = []
+    for source in _curated_sources(manifest.sources, root):
+        path = root / source.relative_path
+        if source.title is None and path.suffix.casefold() == ".pdf":
+            try:
+                document = load_document(path, root)
+            except (OSError, ValueError, RuntimeError):
+                # 旧索引可能仍保存着已移动或无法读取的文件，继续使用已登记的信息。
+                pass
+            else:
+                # 同路径的文件也可能换版。只从正式索引对应的那份原文补名称。
+                if document.content_hash == source.content_hash and (title := document.metadata.get("title")):
+                    source = source.model_copy(update={"title": title})
+        sources.append(source)
+    return manifest, sources
+
+
 def make_real_ports(
     settings: Settings, *, source_files: Sequence[Path] | None = None,
     on_file: Callable[[int, int], None] | None = None,
     copy_from: IndexPointer | None = None,
 ) -> StagingPorts:
-    """装配构建端口。copy_from 的向量原样拷贝，只对 source_files 指定的新文件运行摄取。"""
+    """装配构建端口。copy_from 配合空 source_files 时只复制现有索引，用于刷新目录。"""
 
-    import chromadb
+    from evidenceflow.storage.milvus import connect_store, list_collections, physical_collection_name
 
     from evidenceflow.embedding import BgeM3EmbeddingProvider
     from evidenceflow.ingestion import BgeM3Tokenizer, IngestionService
     from evidenceflow.ingestion.loader import load_document
     from evidenceflow.ingestion.service import discover_source_files
-    from evidenceflow.storage import ChromaVectorStore
+    from evidenceflow.storage import MilvusVectorStore
 
     root = Path(settings.source_docs_path)
-    client = chromadb.PersistentClient(path=str(settings.vector_db_path))
+    client = connect_store(settings)
     provider = None
+    catalog_only = copy_from is not None and source_files is not None and not source_files
 
     def embedding_provider() -> BgeM3EmbeddingProvider:
         """扫描文档成功后再加载模型，构建与 smoke 共用此实例。"""
@@ -592,26 +622,31 @@ def make_real_ports(
         return provider
 
     def scan_sources() -> list[SourceRecord]:
+        """全量重建复用人工目录，增量上传的新文件沿用加载器核验的标题。"""
         files = source_files if source_files is not None else discover_source_files(root, root)
         documents = [load_document(path, root) for path in files]
-        return manifest_sources_from_documents(documents)
+        sources = manifest_sources_from_documents(documents)
+        return _curated_sources(sources, root) if source_files is None else sources
 
     def active_chunk_ids(collection_name: str) -> list[str]:
-        # Open active read-only: ChromaVectorStore does not modify the metadata of an existing
+        # Open active read-only: MilvusVectorStore does not modify the metadata of an existing
         # collection.
-        return [chunk.chunk_id for chunk in ChromaVectorStore(settings.vector_db_path, collection_name).iter_all_chunks()]
+        return [chunk.chunk_id for chunk in MilvusVectorStore(settings, collection_name).iter_all_chunks()]
 
-    def build(collection_name: str, report_stage: Callable[[BuildJobStatus], None]) -> ChromaVectorStore:
+    def smoke_embedding() -> list[float]:
+        """目录刷新用已有向量验证候选可查，正文构建仍用实际查询向量。"""
+        if catalog_only:
+            assert copy_from is not None
+            original = MilvusVectorStore(settings, copy_from.collection_name, create_if_missing=False)
+            return next(original.iter_all_chunks_with_embeddings())[1]
+        return embedding_provider().embed_query(SMOKE_QUERY)
+
+    def build(collection_name: str, report_stage: Callable[[BuildJobStatus], None]) -> MilvusVectorStore:
         reporter = StageReporter(report_stage)
         reporter.reach("PARSING")
-        store = ChromaVectorStore(
-            settings.vector_db_path,
+        store = MilvusVectorStore(
+            settings,
             collection_name,
-            # Do not write the legacy "hnsw:space" key: nothing in the source reads it and cosine
-            # is
-            # guaranteed by ChromaVectorStore's configuration. (Collections carrying that key can
-            # still be
-            # rewritten for lifecycle, see mark_collection_lifecycle.)
             collection_metadata={
                 "chunk_strategy": settings.chunk_strategy,
                 "storage_contract": "domain_chunk_metadata_v2",
@@ -619,7 +654,7 @@ def make_real_ports(
             },
         )
         if copy_from is not None:
-            original = ChromaVectorStore(settings.vector_db_path, copy_from.collection_name, create_if_missing=False)
+            original = MilvusVectorStore(settings, copy_from.collection_name, create_if_missing=False)
             rows = original.iter_all_chunks_with_embeddings()
             copied = 0
             while batch := list(islice(rows, 256)):
@@ -628,6 +663,9 @@ def make_real_ports(
                 copied += len(batch)
             if copied != copy_from.chunk_count:
                 raise RuntimeError("active chunk count changed while copying the snapshot")
+        if catalog_only:
+            reporter.reach("INDEXING")
+            return store
         service = IngestionService(
             root,
             Observed(BgeM3Tokenizer(settings.embedding_model), {"encode": lambda: reporter.reach("CHUNKING")}),
@@ -657,16 +695,16 @@ def make_real_ports(
 
     return StagingPorts(
         scan_sources=scan_sources,
-        list_collections=lambda: {item.name for item in client.list_collections()},
+        list_collections=lambda: list_collections(client),
         active_chunk_ids=active_chunk_ids,
         build=build,
-        smoke_embedding=lambda: embedding_provider().embed_query(SMOKE_QUERY),
-        delete_collection=lambda name: client.delete_collection(name),
-        set_collection_lifecycle=lambda name, status, *, missing_ok=False: ChromaFlagWriter(client)(
+        smoke_embedding=smoke_embedding,
+        delete_collection=lambda name: client.drop_collection(physical_collection_name(name)),
+        set_collection_lifecycle=lambda name, status, *, missing_ok=False: MilvusFlagWriter(client)(
             name, status, missing_ok=missing_ok
         ),
         # 只读打开；collection 不存在时直接失败，不留下空集合。
-        open_collection=lambda name: ChromaVectorStore(
-            settings.vector_db_path, name, create_if_missing=False
+        open_collection=lambda name: MilvusVectorStore(
+            settings, name, create_if_missing=False
         ),
     )

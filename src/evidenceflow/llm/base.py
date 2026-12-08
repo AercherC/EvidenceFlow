@@ -24,12 +24,16 @@ class LLMDeadlineExceeded(LLMRequestError):
     """本次调用的上游截止时间已到，不能再发送请求或使用迟到的回复。"""
 
 
-_REMAINING_TIME: ContextVar[Callable[[], float] | None] = ContextVar("llm_remaining_time", default=None)
+class LLMOutputLimitError(LLMRequestError):
+    """模型服务因长度限制结束生成，回复不完整。"""
+
+
+_REMAINING_TIME: ContextVar[Callable[[], float | None] | None] = ContextVar("llm_remaining_time", default=None)
 
 
 @contextmanager
-def llm_deadline(remaining_time: Callable[[], float]) -> Iterator[None]:
-    """让本次编排的决策、生成及修复共享同一截止时间。"""
+def llm_deadline(remaining_time: Callable[[], float | None]) -> Iterator[None]:
+    """在传输和重试边界检查停止；返回 None 时由客户端使用自己的请求超时。"""
     token = _REMAINING_TIME.set(remaining_time)
     try:
         yield
@@ -43,7 +47,7 @@ def remaining_llm_time() -> float | None:
     if remaining is None:
         return None
     seconds = remaining()
-    if seconds <= 0:
+    if seconds is not None and seconds <= 0:
         raise LLMDeadlineExceeded("LLM deadline exceeded")
     return seconds
 

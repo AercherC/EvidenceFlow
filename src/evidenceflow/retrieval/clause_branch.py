@@ -5,39 +5,44 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
-from evidenceflow.domain.chunk import DocumentChunk, RerankedRetrievedChunk, RetrievedChunk
-from evidenceflow.domain.question import QuestionPlan, plan_question, scoped_training_question
+from evidenceflow.domain.chunk import DocumentChunk, LexicalRetrievedChunk, RerankedRetrievedChunk, RetrievedChunk
+from evidenceflow.domain.question import QuestionPlan, has_cjk, has_document_topic, plan_question, scoped_training_question
 from evidenceflow.domain.question import split_clauses as split_clauses
 from evidenceflow.retrieval.clause_bm25 import BM25Index
-from evidenceflow.retrieval.reranker import DenseRerankerRetriever, LearnedReranker, RerankerError
+from evidenceflow.retrieval.document_semantic import DocumentSemanticIndex
+from evidenceflow.retrieval.source_scope import SourceScopeResolver
+from evidenceflow.retrieval.reranker import (
+    RRF_RANK_CONSTANT, DenseRerankerRetriever, LearnedReranker, rerank_candidates,
+    RerankerError, has_rerank_deadline, merge_candidate_ranks, rank_scored_candidates,
+)
 from evidenceflow.retrieval.retriever import DenseRetriever, InvalidQueryError
 from evidenceflow.tracing import TraceRecorder, resolve_recorder, safe_record
 
 logger = logging.getLogger(__name__)
 
-# 比较两篇论文的显式分配词。英语 each 另限于紧跟在论文名之后，避免 each point 误路由。
-_PARALLEL_PAPER_MARKER = re.compile(r"分别|各自|\brespectively\b", re.IGNORECASE)
-_AFTER_PAPER_EACH = re.compile(r"\s+each\b", re.IGNORECASE)
-# 只把直接限定题项的论文名用于硬范围，例如 “PF-Net's decoder” 或 “PF-Net 的解码器”。
-_PAPER_OWNER = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]+)(?:['’]s\b|\s*的)")
-# 题项开头的「论文名 + 实验」明确限定来源，引用编号则可用于跨语言词项召回。
-_PAPER_EXPERIMENT = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*)\s*实验")
 _REFERENCE_NUMBER = re.compile(r"[\[［]([0-9]{1,4})[\]］]")
 # 默认的 25 个 Dense 位置中，最多用 5 个尾部位置补入同论文候选。
 PAPER_TAIL_SLOTS = 5
+# 词项与语义各自只推荐少量文档，两路共用正文尾部配额。
+DOCUMENT_RECALL_K = 3
+# 两阶段对照为每篇候选文档留有限的篇内证据配额。
+DOCUMENT_EVIDENCE_K = 5
 FusionOrder = Literal["clause_first", "original_first", "rank_aware"]
+Candidate = RetrievedChunk | LexicalRetrievedChunk
 
 
-def has_cjk(text: str) -> bool:
-    """CJK symbols/ideographs (U+3000–U+9FFF) or full-width forms (U+FF00–U+FFEF)."""
+class BoundedLexicalSearch(Protocol):
+    """远端同版本词项查询，可预过滤文档和已经选中的 Dense 块。"""
 
-    return any(0x3000 <= ord(ch) <= 0x9FFF or 0xFF00 <= ord(ch) <= 0xFFEF for ch in text)
+    def __call__(
+        self, query: str, top_k: int, *, document_id: str | None = None, exclude: Sequence[str] = (),
+    ) -> list[LexicalRetrievedChunk]: ...
 
 
 def paper_passage(chunk: DocumentChunk) -> str:
@@ -118,11 +123,15 @@ def _rank_aware_sources(
 
 @dataclass(frozen=True)
 class ClauseSearchResult:
-    """保留融合命中、子句命中和按题序确认的论文范围。"""
+    """保留融合命中和各题项的证据成员，分别来自不同论文时才提供题序范围。"""
 
     hits: list[RerankedRetrievedChunk]
     clause_hits: tuple[tuple[str, ...], ...] = ()
     document_scopes: tuple[str, ...] = ()
+    # 按题序保留已经实际评分的同篇候选；原始召回回退项和整题分支不供逐项补证。
+    scored_clause_hits: tuple[tuple[RerankedRetrievedChunk, ...], ...] = ()
+    # 只保存这些已评分块在整题分支中的相对排序，供请求内换证交叉挑选。
+    original_candidate_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -131,11 +140,12 @@ class _BranchInput:
 
     query: str
     kind: str
-    pool: list[RetrievedChunk]
+    pool: Sequence[Candidate]
     bm25_count: int = 0
     reranker: LearnedReranker | None = None
     with_paper_context: bool = False
     document_id: str | None = None
+    dense_rrf_weight: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -151,15 +161,16 @@ class _Branch:
 def _fuse_branches(
     branches: list[_Branch], top_k: int, *, fusion_order: FusionOrder,
 ) -> tuple[list[RerankedRetrievedChunk], dict[str, tuple[int, RerankedRetrievedChunk]]]:
-    """保留实际出块分支的 Dense 名次和重排分数，生成全局连续名次。"""
+    """各分支按统一策略轮转，保留实际出块来源；来源是否已知不取消整题取证。"""
     by_branch = [{item.chunk.chunk_id: item for item in branch.ranked} for branch in branches]
     order = list(enumerate([list(items) for items in by_branch]))
     if fusion_order != "clause_first":
         order.insert(0, order.pop())
     select = _rank_aware_sources if fusion_order == "rank_aware" else _round_robin_sources
+    selected = list(select(order, top_k))
     source = {
         chunk_id: (index, by_branch[index][chunk_id])
-        for index, chunk_id in select(order, top_k)
+        for index, chunk_id in selected
     }
     results = [
         item.model_copy(update={"rank": rank})
@@ -169,7 +180,7 @@ def _fuse_branches(
 
 
 class ClauseBranchRetriever:
-    """Route multi-clause queries through clause branches; delegate the rest to production retrieval."""
+    """按待答题项检索和融合，单题项沿用基础检索或已确定的来源范围。"""
 
     retrieval_strategy = "clause_branch"
 
@@ -187,19 +198,26 @@ class ClauseBranchRetriever:
         trace_recorder: TraceRecorder | None = None,
         paper_aliases: Mapping[str, str] | None = None,
         exact_paper_names: Mapping[str, str] | None = None,
+        catalog_names: Mapping[str, set[str]] | None = None,
         paper_reranker: LearnedReranker | None = None,
         single_query_bm25: bool = False,
-        parallel_papers: bool = False,
+        single_query_hybrid: bool = False,
         balance_two_part_queries: bool = False,
+        bounded_lexical: BoundedLexicalSearch | None = None,
+        document_bm25: BM25Index | None = None,
+        document_recall_mode: Literal["tail", "two_stage"] = "tail",
+        document_semantic: DocumentSemanticIndex | None = None,
     ) -> None:
-        """dense_depth 覆盖整个索引，便于补入同论文候选并保留其真实 Dense 名次。
+        """远端按配额召回。仅本地评测使用 dense_depth 的全库排名口径。
 
         paper_aliases 绑定到 document_id，paper_reranker 仅用于唯一点名的英文子句。
-        exact_paper_names 供题面有明确主语的训练任务检索使用，歧义文件名不进入此表。
+        exact_paper_names 的文件全名及唯一首词用于识别明确来源，与目录别名冲突时不猜文档。
+        catalog_names 使用归一化后的来源标题和别名，同名记录保留全部可能的文档身份。
         fusion_order 只控制最终取块，不改变候选与重排预算。
         single_query_bm25 为常规单句追加词项候选，保留基础 Dense 候选与整题重排上界。
-        parallel_papers 为未拆句的明确双论文比较分配同文档候选与整题候选。
+        single_query_hybrid 让普通全库单问使用 Milvus 两路独立召回，优先于追加和目录补位。
         balance_two_part_queries 给双题项扩大各自候选，仍共用整题重排总预算。
+        document_semantic 可用目录向量补选文档。document_recall_mode 决定目录候选的正文取证配额。
         """
 
         for value, name in (
@@ -212,7 +230,7 @@ class ClauseBranchRetriever:
                 raise ValueError(f"{name} must be a positive integer")
         if isinstance(bm25_k, bool) or not isinstance(bm25_k, int) or bm25_k < 0:
             raise ValueError("bm25_k must be a non-negative integer")
-        if bm25_k and bm25 is None:
+        if bm25_k and bm25 is None and bounded_lexical is None:
             raise ValueError("bm25_k > 0 needs a BM25 index")
         if clause_pool_k + bm25_k > base.reranker.max_candidates:
             raise ValueError("a clause pool must fit the reranker's max_candidates")
@@ -220,6 +238,10 @@ class ClauseBranchRetriever:
             raise ValueError("fusion_order must be clause_first, original_first or rank_aware")
         self.base = base
         self.bm25 = bm25
+        self._bounded_lexical = bounded_lexical
+        self._document_bm25 = document_bm25
+        self.document_recall_mode = document_recall_mode
+        self._document_semantic = document_semantic
         self.dense_depth = dense_depth
         self.clause_pool_k = clause_pool_k
         self.bm25_k = bm25_k
@@ -229,30 +251,9 @@ class ClauseBranchRetriever:
         self.trace_recorder = trace_recorder
         self._paper_reranker = paper_reranker
         self.single_query_bm25 = single_query_bm25
-        self.parallel_papers = parallel_papers
+        self.single_query_hybrid = single_query_hybrid
         self.balance_two_part_queries = balance_two_part_queries
-        # 运行时将别名绑定到当前索引的 document_id。优先匹配长名称并排除数据集名。
-        self._paper_aliases = {
-            alias.casefold(): document_id for alias, document_id in (paper_aliases or {}).items()
-        }
-        self._exact_paper_names = {**(exact_paper_names or {}), **self._paper_aliases}
-        # 用受索引约束的文件全名、首个名称词或显式别名识别题项。碰撞时不猜文档。
-        owners: dict[str, set[str]] = defaultdict(set)
-        for name, document_id in (exact_paper_names or {}).items():
-            for alias in (name, name.partition(" ")[0]):
-                owners[self._scope_key(alias)].add(document_id)
-        for alias, document_id in self._paper_aliases.items():
-            owners[self._scope_key(alias)].add(document_id)
-        self._scope_owners = {name: next(iter(ids)) for name, ids in owners.items() if len(ids) == 1}
-        aliases = "|".join(re.escape(alias) for alias in sorted(self._paper_aliases, key=len, reverse=True))
-        self._paper_names = (
-            re.compile(
-                r"(?<![A-Za-z0-9_-])(?:" + aliases + r")(?![A-Za-z0-9_-]|\s*(?:数据集|dataset\b))",
-                re.I | re.ASCII,
-            )
-            if aliases
-            else None
-        )
+        self._sources = SourceScopeResolver(paper_aliases or {}, exact_paper_names or {}, catalog_names or {})
 
     # 诊断脚本通过这些只读属性访问基础检索组件和深度。
 
@@ -288,23 +289,79 @@ class ClauseBranchRetriever:
         """按查询意图检索，返回融合后的 Top-K。"""
         return self.retrieve_with_branches(query, top_k).hits
 
-    def top_k_for_query(self, query: str) -> int:
-        """公开线上默认输出深度，供离线观测复用而不重写路由规则。"""
-        return self._default_top_k(plan_question(query))
-
-    def _default_top_k(self, plan: QuestionPlan) -> int:
+    def top_k_for_plan(self, plan: QuestionPlan) -> int:
+        """沿用已确定的检索路径选择输出深度，无需再次解析原题。"""
         return self.final_top_k if len(plan.parts) > 1 else self.base.final_top_k
+
+    def plan_query(
+        self, query: str, *, document_id: str | None = None, auto_scope: bool | None = None,
+    ) -> QuestionPlan:
+        """绑定当前目录的来源。缺省自动选文，与 Agent 一致且不依赖存储后端。"""
+        if not isinstance(query, str) or not query.strip():
+            raise InvalidQueryError("query must not be empty or whitespace")
+        _, spans = self._catalog_scope(query)
+        scope_source = "explicit" if document_id is not None else "catalog"
+        plan = plan_question(query, source_spans=spans)
+        if plan.rewrite is not None:
+            # 草稿里提到的论文是待改写材料；选文只读取用户要求和显式文档范围。
+            if document_id is None and auto_scope is not False:
+                document_id = self._sources.resolve(plan.rewrite.instruction)
+                if document_id is None and plan.rewrite.reference_page is not None:
+                    # 页码是定位指令，唯一目录身份才能把它变成原文回读。
+                    names = {doc for match in self._sources.mentions(plan.rewrite.instruction)
+                             if match.role not in {"dataset", "reference"} for doc in match.documents}
+                    if len(names) == 1:
+                        document_id, = names
+            return replace(plan, document_id=document_id, scope_source=scope_source if document_id else None)
+        # 分配词产生真正的待答题项，候选执行和生成不再维护独立的“双论文”分支。
+        distributed = self._sources.distributed_parts(query) if len(plan.parts) == 1 else None
+        if distributed:
+            plan = replace(plan, parts=distributed[0])
+        preamble_plan = None
+        preamble = self._sources.preamble(query)
+        if preamble:
+            _, offset = preamble
+            preamble_plan = plan_question(query[offset:], source_spans=tuple(
+                (left - offset, right - offset) for left, right in spans if left >= offset
+            ))
+        if auto_scope is None:
+            # 来源判断属于查询语义，不能由词项接口是否存在决定。
+            auto_scope = True
+        if document_id is None and auto_scope and not plan.comparison and (preamble_plan or len(plan.parts) == 1):
+            document_id = self._sources.resolve(query)
+            # 来源前缀覆盖整题。逐项再检查句首主语等仅在本题项可识别的切换。
+            if document_id is not None and preamble_plan is not None and any(
+                self._clause_document(part) not in (None, document_id) for part in preamble_plan.parts
+            ):
+                document_id = None
+        if document_id is not None:
+            # 来源前缀与实际范围一致时，只用待找事实做向量召回和重排。
+            if preamble_plan is not None and preamble[0] == document_id:
+                plan = preamble_plan
+            attributions = tuple(self._sources.attribution_identity(part, document_id) for part in plan.parts)
+            return replace(plan, document_id=document_id, scope_source=scope_source,
+                           part_attributions=attributions if any(attributions) else ())
+        if len(plan.parts) == 1:
+            return plan
+        documents = distributed[1] if distributed else tuple(map(self._clause_document, plan.parts))
+        attributions = tuple(self._sources.attribution_identity(part, scope)
+                             for part, scope in zip(plan.parts, documents, strict=True))
+        return replace(plan, part_documents=documents, part_attributions=attributions if any(attributions) else ())
 
     def retrieve_with_branches(
         self, query: str, top_k: int | None = None, *, document_scope: str | None = None,
     ) -> ClauseSearchResult:
-        """规划候选并融合。补搜可传入首轮已确认的文档身份，改写词不改变范围。"""
-        if not isinstance(query, str) or not query.strip():
-            raise InvalidQueryError("query must not be empty or whitespace")
-        plan = plan_question(query)
-        single_query = document_scope is not None or len(plan.parts) == 1
-        default_top_k = self.base.final_top_k if single_query else self.final_top_k
-        effective_top_k = default_top_k if top_k is None else top_k
+        """独立检索及改写补搜走同一规划入口，兼容历史 Exact 的隐式选文规则。"""
+        plan = self.plan_query(query, document_id=document_scope)
+        return self.retrieve_plan(plan, top_k)
+
+    def retrieve_plan(
+        self, plan: QuestionPlan, top_k: int | None = None, *, include_scored_clauses: bool = False,
+    ) -> ClauseSearchResult:
+        """执行既定检索计划；实验调用可额外保留逐项已评分的同篇候选。"""
+        query, document_scope = plan.search_query, plan.document_id
+        single_query = len(plan.parts) == 1
+        effective_top_k = self.top_k_for_plan(plan) if top_k is None else top_k
         if (
             isinstance(effective_top_k, bool)
             or not isinstance(effective_top_k, int)
@@ -314,23 +371,36 @@ class ClauseBranchRetriever:
 
         recorder = resolve_recorder(self.trace_recorder)
         started = time.perf_counter()
-        scopes = () if single_query else self._document_scopes(plan)
-        if document_scope is not None:
-            pool, lexical = self._scoped_pool(query, document_scope, local_rank=True)
+        scopes = () if single_query or document_scope is not None else self._document_scopes(plan)
+        if single_query and document_scope is not None:
+            # 篇内单问也受本次总预算约束，词项候选只使用 Dense 配额后的余额。
+            dense_k = min(self.clause_pool_k, self.pair_budget)
+            pool, lexical = self._scoped_pool(
+                query, document_scope, dense_k=dense_k,
+                bm25_k=min(self.bm25_k, self.pair_budget - dense_k),
+            )
             inputs = [_BranchInput(query, "scoped_clause", pool, lexical, with_paper_context=True,
                                    document_id=document_scope)]
         elif single_query:
             inputs = self._single_candidates(query, plan, effective_top_k)
         else:
-            inputs = self._multi_candidates(query, plan, scopes)
+            inputs = self._multi_candidates(query, plan)
         if not inputs:
-            return ClauseSearchResult(self.base.retrieve(query, top_k))
+            if self.pair_budget >= self.reranker_input_k:
+                return ClauseSearchResult(self.base.retrieve(query, top_k))
+            if effective_top_k > self.reranker_input_k:
+                raise ValueError("top_k must not exceed reranker_input_k")
+            # 普通单问回退不能绕过较小预算；沿用底层的正文包装和 Dense 融合权重。
+            pool = self.dense_retriever.retrieve(query, top_k=self.pair_budget)
+            inputs = [_BranchInput(query, "original", pool, dense_rrf_weight=self.base.dense_rrf_weight)]
+        candidate_ms = (time.perf_counter() - started) * 1000
         has_original = inputs[-1].kind == "original"
         clause_count = len(inputs) - has_original
         safe_record(
             recorder,
             "retrieval.branch.planned",
             clause_count=clause_count,
+            candidate_duration_ms=candidate_ms,
             bm25_clause_count=sum(bool(branch.bm25_count) for branch in inputs),
             original_depth=len(inputs[-1].pool) if has_original else 0,
             **({"queries": [
@@ -339,23 +409,23 @@ class ClauseBranchRetriever:
                 for branch in inputs
             ]} if getattr(recorder, "tool_details", False) else {}),
         )
-        branches = [
-            self._rerank(
-                branch.query, branch.kind, branch.pool, branch.bm25_count,
-                reranker=branch.reranker, with_paper_context=branch.with_paper_context,
-            )
-            for branch in inputs
-        ]
-        fusion_order = self.fusion_order if has_original and not single_query else "clause_first"
-        if (
-            self.balance_two_part_queries and clause_count == 2
-            and {branch.kind for branch in branches[:clause_count]} == {"clause", "scoped_clause"}
-        ):
-            # 一项已定向且另一项仍需全库搜索时，先轮到两个题项，再消费整题名额。
-            fusion_order = "clause_first"
-        results, source = _fuse_branches(branches, effective_top_k, fusion_order=fusion_order)
+        rerank_started = time.perf_counter()
+        branches = self._rank_branches(inputs, effective_top_k, recorder)
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000
+        # 同文档多问句先轮转题项，使用较小 Top-K 时也尽量覆盖各项。
+        fusion_order = (
+            self.fusion_order if has_original and not single_query and document_scope is None else "clause_first"
+        )
         # 相同子句也会分别调用模型，成本不能按 query/chunk 去重。
-        pair_count = sum(len(branch.ranked) for branch in branches)
+        pair_count = sum(item.reranker_score is not None for branch in branches for item in branch.ranked)
+        full_ranking = getattr(recorder, "full_ranking", False)
+        # 完整追踪包含按来源顺序回退的候选；评分对数只记实际取得分数的候选。
+        fusion_depth = (
+            max(effective_top_k, sum(len(branch.ranked) for branch in branches))
+            if full_ranking else effective_top_k
+        )
+        fused, source = _fuse_branches(branches, fusion_depth, fusion_order=fusion_order)
+        results = fused[:effective_top_k]
         logger.info(
             "retrieval completed",
             extra={
@@ -371,6 +441,7 @@ class ClauseBranchRetriever:
                 recorder,
                 "retrieval.branch.completed",
                 pair_count=pair_count,
+                rerank_duration_ms=rerank_ms,
                 output_count=len(results),
                 branches=[
                     {
@@ -378,6 +449,8 @@ class ClauseBranchRetriever:
                         "kind": branch.kind,
                         "dense_count": branch.dense_count,
                         "bm25_count": branch.bm25_count,
+                        **({"scored_count": sum(item.reranker_score is not None for item in branch.ranked)}
+                           if getattr(recorder, "tool_details", False) else {}),
                         # 完整分支排名用于评测归因。全局 Dense 排名和融合列表无法反推这些候选。
                         "ranking": [
                             {"chunk_id": item.chunk.chunk_id, "document_id": item.chunk.document_id}
@@ -392,10 +465,15 @@ class ClauseBranchRetriever:
                         "chunk_id": item.chunk.chunk_id,
                         "branch": source[item.chunk.chunk_id][0],
                         "candidate_rank": item.candidate_rank,
+                        **({"lexical_rank": item.lexical_rank} if item.lexical_rank is not None else {}),
                         "reranker_score": item.reranker_score,
                     }
                     for item in results
                 ],
+                **({"ranking": [
+                    {"chunk_id": item.chunk.chunk_id, "document_id": item.chunk.document_id}
+                    for item in fused
+                ]} if full_ranking else {}),
             )
         if single_query:
             return ClauseSearchResult(results)
@@ -404,41 +482,56 @@ class ClauseBranchRetriever:
             tuple(item.chunk.chunk_id for item in branch.ranked if item.chunk.chunk_id in selected_ids)
             for branch in branches[:clause_count]
         )
-        return ClauseSearchResult(results, clause_hits, scopes)
+        scored_clause_hits = tuple(
+            tuple(item for item in branch.ranked
+                  if item.reranker_score is not None and item.chunk.document_id == source.document_id)
+            for branch, source in zip(branches[:clause_count], inputs[:clause_count], strict=True)
+        ) if include_scored_clauses and scopes else ()
+        original_candidate_ids = ()
+        if scored_clause_hits and has_original:
+            # 只保留同时属于有效题项候选的块身份，原来的整题分支可包括按来源顺序回退的排名。
+            locally_scored = {hit.chunk.chunk_id for group in scored_clause_hits for hit in group}
+            original_candidate_ids = tuple(hit.chunk.chunk_id for hit in branches[-1].ranked
+                                           if hit.chunk.chunk_id in locally_scored)
+        return ClauseSearchResult(results, clause_hits, scopes, scored_clause_hits, original_candidate_ids)
 
     def _multi_candidates(
-        self, query: str, plan: QuestionPlan, scopes: tuple[str, ...],
+        self, query: str, plan: QuestionPlan,
     ) -> list[_BranchInput]:
-        """为每个独立目标分配候选，并将剩余配额交给整题分支。"""
-        papers = [self._named_paper(part) for part in plan.parts]
+        """按计划统一来源与评分查询，再分配候选；整题使用公共范围及剩余配额。"""
+        common_document = plan.document_id
         balanced = self.balance_two_part_queries and len(plan.parts) == 2
-        part_documents = (
-            scopes or tuple(self._clause_document(part) for part in plan.parts)
-            if balanced else (None,) * len(plan.parts)
-        )
+        # 题项来源是语义约束；两题平衡开关只影响配额，不能取消三题或部分已知的来源。
+        part_documents = plan.part_documents or (None,) * len(plan.parts)
         depth = self.clause_pool_k
-        if balanced and (any(part_documents) or not any(map(has_cjk, plan.parts))):
+        scoped_lexical_k = None
+        if balanced and (common_document or any(part_documents) or not any(map(has_cjk, plan.parts))):
             # 把可借用的整题候选均分给两个题项，给整题分支留至少半个普通候选池。
             # 跨语言且两项都无法定向时保留整题候选深度，利用整题词义消歧。
             extra_depth = (self.pair_budget - self.reranker_input_k // 2) // 2 - self.bm25_k
             depth = max(depth, min(extra_depth, self.reranker_input_k - self.bm25_k))
+        if common_document is not None:
+            # 多题项共享总预算，额度较小时仍平均给各项保留候选。
+            per_part = self.pair_budget // len(plan.parts)
+            if not per_part:
+                raise ValueError("clause candidates exceed pair_budget")
+            depth = min(depth, per_part)
+            scoped_lexical_k = min(self.bm25_k, per_part - depth)
+        papers = [self._named_paper(part) for part in plan.parts] if common_document is None else [None] * len(plan.parts)
         inputs = []
         for index, (part, paper) in enumerate(zip(plan.parts, papers, strict=True)):
-            if scopes:
-                pool, lexical = self._scoped_pool(part, scopes[index], dense_k=depth)
-                inputs.append(_BranchInput(part, "scoped_clause", pool, lexical, with_paper_context=True,
-                                           document_id=scopes[index]))
-                continue
+            # 执行只遵守公共范围和题项绑定；来源推断集中在计划中，供生成阶段复用。
+            document_id = common_document if common_document is not None else part_documents[index]
             training = scoped_training_question(part) if plan.coordinated else None
-            scoped_paper = self._exact_paper_names.get(training[0].casefold()) if training else None
-            if training and scoped_paper:
-                # 用题面的实体保持向量召回的指向，重排时只问该论文内待找的细节。
-                ranking = self.dense_retriever.retrieve(part, top_k=self.dense_depth)
-                pool = [item for item in ranking if item.chunk.document_id == scoped_paper][:depth]
-                inputs.append(_BranchInput(training[1], "scoped_clause", pool, document_id=scoped_paper))
-            elif document_id := part_documents[index]:
-                # 另一题项的来源未知时，已点名的题项仍可在该论文内检索。
-                pool, lexical = self._scoped_pool(part, document_id, dense_k=depth)
+            if document_id is not None and training:
+                # 原题保留召回实体；重排只问待查属性，标题与章节补充已绑定的来源。
+                pool = self.dense_retriever.retrieve(part, top_k=depth, document_id=document_id)
+                inputs.append(_BranchInput(training[1], "scoped_clause", pool, with_paper_context=True,
+                                           document_id=document_id))
+            elif document_id is not None:
+                pool, lexical = self._scoped_pool(
+                    part, document_id, dense_k=depth, bm25_k=scoped_lexical_k,
+                )
                 inputs.append(_BranchInput(part, "scoped_clause", pool, lexical, with_paper_context=True,
                                            document_id=document_id))
             else:
@@ -448,94 +541,82 @@ class ClauseBranchRetriever:
                     reranker=self._paper_reranker if paper and not has_cjk(part) else None,
                     with_paper_context=any(papers),
                 ))
+        if any(branch.document_id is not None for branch in inputs):
+            # 未定向题项要独立区分来源；评分文本不应随题数或预算优化开关变化。
+            inputs = [replace(branch, with_paper_context=True) if branch.kind == "clause" else branch
+                      for branch in inputs]
         remaining = self.pair_budget - sum(len(branch.pool) for branch in inputs)
         if remaining < 0:
             raise ValueError("clause candidates exceed pair_budget")
         if remaining:
-            pool = self.dense_retriever.retrieve(query, top_k=min(self.reranker_input_k, remaining))
-            inputs.append(_BranchInput(query, "original", pool))
+            depth = min(self.reranker_input_k, remaining)
+            if common_document is not None:
+                pool = self.dense_retriever.retrieve(query, top_k=depth, document_id=common_document)
+            else:
+                pool = self.dense_retriever.retrieve(query, top_k=depth)
+            inputs.append(_BranchInput(query, "original", pool, with_paper_context=common_document is not None,
+                                       document_id=common_document))
         return inputs
 
-    @staticmethod
-    def _scope_key(name: str) -> str:
-        """统一文件名中的分隔符，例如 Hyper-PCN 和 hyper_pcn。"""
-        return re.sub(r"[\s_-]+", "", name.casefold())
+    def _catalog_scope(self, query: str) -> tuple[set[str], tuple[tuple[int, int], ...]]:
+        """目录命中只提供标题边界，硬范围由来源角色解析器独立判断。"""
+        return self._sources.catalog_scope(query)
 
     def _clause_document(self, part: str) -> str | None:
-        """只对能唯一识别来源的题项使用硬文档范围。"""
-        names = _PAPER_OWNER.findall(part)
-        if experiment := _PAPER_EXPERIMENT.match(part):
-            names.append(experiment[1])
-        documents = {
-            document_id for name in names
-            if (document_id := self._scope_owners.get(self._scope_key(name))) is not None
-        }
-        return next(iter(documents)) if len(documents) == 1 else None
+        """比较题保留多路取证；其余题项仅接受唯一的来源角色。"""
+        _, spans = self._catalog_scope(part)
+        if plan_question(part, source_spans=spans).comparison:
+            return None
+        return self._sources.resolve(part)
+
+    def resolve_document_scope(self, query: str) -> str | None:
+        """兼容只读范围的调用方，使用和实际检索相同的计划。"""
+        return self.plan_query(query, auto_scope=True).document_id
+
+    def mentions_paper_name(self, query: str) -> bool:
+        """识别题面中新提到的名称，含同名数据集和有歧义的论文别名。"""
+        return bool(self._sources.mentions(query))
 
     def _document_scopes(self, plan: QuestionPlan) -> tuple[str, ...]:
-        """只有多个题项分别指向不同的唯一论文时，才给它们固定范围。"""
-        scopes = []
-        for part in plan.parts:
-            papers = {
-                document_id for name in _PAPER_OWNER.findall(part)
-                if (document_id := self._scope_owners.get(self._scope_key(name))) is not None
-            }
-            if len(papers) != 1:
-                return ()
-            scopes.append(papers.pop())
-        return tuple(scopes) if len(set(scopes)) == len(scopes) else ()
+        """各题项分别指向不同的唯一论文时，为 Agent 保留题项与来源的绑定。"""
+        scopes = tuple(document_id for document_id in plan.part_documents if document_id is not None)
+        return scopes if len(set(scopes)) == len(plan.parts) else ()
 
     def _scoped_pool(
-        self, query: str, document_id: str, *, dense_k: int | None = None, local_rank: bool = False,
-    ) -> tuple[list[RetrievedChunk], int]:
-        """显式文档查询下推向量过滤，自动定向的题项保留真实全库名次。"""
+        self, query: str, document_id: str, *, dense_k: int | None = None, bm25_k: int | None = None,
+        query_embedding: list[float] | None = None,
+    ) -> tuple[Sequence[Candidate], int]:
+        """先限定文档再分配 Dense/BM25 配额；返回篇内名次，可复用查询向量。"""
         dense_k = self.clause_pool_k if dense_k is None else dense_k
-        lexical_enabled = self.bm25 is not None and self.bm25_k and not has_cjk(query)
-        if local_rank:
-            ranking = self.dense_retriever.retrieve(
-                query, top_k=self.dense_depth if lexical_enabled else dense_k, document_id=document_id,
-            )
-        else:
-            ranking = [
-                hit for hit in self.dense_retriever.retrieve(query, top_k=self.dense_depth)
-                if hit.chunk.document_id == document_id
-            ]
+        bm25_k = self.bm25_k if bm25_k is None else bm25_k
+
+        def retrieve_local(depth: int) -> list[RetrievedChunk]:
+            if query_embedding is not None:
+                return self.dense_retriever.vector_store.search(query_embedding, depth, document_id=document_id)
+            return self.dense_retriever.retrieve(query, top_k=depth, document_id=document_id)
+
+        if self._bounded_lexical is not None:
+            dense = retrieve_local(dense_k)
+            lexical = self._bounded_lexical(
+                query, bm25_k, document_id=document_id, exclude=[hit.chunk.chunk_id for hit in dense],
+            ) if bm25_k and not has_cjk(query) else []
+            return [*dense, *lexical], len(lexical)
+        lexical_enabled = self.bm25 is not None and bm25_k and not has_cjk(query)
+        # 文档过滤先于 Top-K；全库截断后再过滤会永久丢掉篇内相关段落。
+        ranking = retrieve_local(self.dense_depth if lexical_enabled else dense_k)
         dense = ranking[:dense_k]
         if not lexical_enabled:
             return dense, 0
         remainder = {hit.chunk.chunk_id: hit for hit in ranking[dense_k:]}
         if not remainder:
             return dense, 0
-        if local_rank:
-            # 显式范围也限制词项召回，避免按全库 BM25 排序再丢掉其他文档。
-            ids = self.bm25.search(query, self.bm25_k, positive_only=True, allowed_ids=set(remainder))
-            return dense + [remainder[chunk_id] for chunk_id in ids], len(ids)
-        lexical = [
-            remainder[chunk_id] for chunk_id in self.bm25.search(query, self.bm25.size, positive_only=True)
-            if chunk_id in remainder
-        ][:self.bm25_k]
-        return dense + lexical, len(lexical)
+        ids = self.bm25.search(query, bm25_k, positive_only=True, allowed_ids=set(remainder))
+        return dense + [remainder[chunk_id] for chunk_id in ids], len(ids)
 
     def _single_candidates(self, query: str, plan: QuestionPlan, top_k: int) -> list[_BranchInput]:
-        """单目标仅在有明确的论文范围或词项信号时使用专用候选。"""
+        """先走已有的专用路径，普通全库单问可选择正文融合或目录补位。"""
         base_depth = self.reranker_input_k
         depth = min(base_depth, self.pair_budget)
-        parallel = self._parallel_papers(query) if self.parallel_papers else ()
-        if parallel:
-            # 两篇合用一次全库 Dense 排名及基础重排预算，余额交给整题。
-            per_paper = min(self.clause_pool_k, depth // 4)
-            if not per_paper:
-                return []
-            ranking = self.dense_retriever.retrieve(query, top_k=self.dense_depth)
-            inputs = [
-                _BranchInput(query, "paper",
-                             [item for item in ranking if item.chunk.document_id == paper][:per_paper],
-                             with_paper_context=True)
-                for paper in parallel
-            ]
-            original_depth = depth - sum(len(branch.pool) for branch in inputs)
-            return [*inputs, _BranchInput(query, "original", ranking[:original_depth])]
-
         paper = self._named_paper(query)
         if paper is not None:
             pool, _ = self._clause_pool(query, paper, dense_k=depth, bm25_k=0)
@@ -558,6 +639,11 @@ class ClauseBranchRetriever:
                 query, depth, lexical_slots, lexical_query=lexical_query,
             )
             return [_BranchInput(query, "name_lookup", pool, added)]
+        if (self.single_query_hybrid and self._bounded_lexical is not None
+                and not plan.comparison and lexical_query is None):
+            if top_k > base_depth:
+                raise ValueError("top_k must not exceed reranker_input_k")
+            return [self._hybrid_candidates(query, depth)]
         if self.single_query_bm25 and not has_cjk(query):
             slots = min(self.bm25_k, self.pair_budget - base_depth, self.reranker.max_candidates - base_depth)
             if slots > 0:
@@ -565,26 +651,146 @@ class ClauseBranchRetriever:
                     raise ValueError("top_k must not exceed reranker_input_k")
                 pool, added = self._single_lexical_pool(query, base_depth, slots, preserve_dense=True)
                 return [_BranchInput(query, "clause", pool, added)]
+        if depth > top_k and (self._document_bm25 is not None or self._document_semantic is not None):
+            two_stage = self.document_recall_mode == "two_stage"
+            has_topic = (not plan.comparison and not lexical_query and has_document_topic(query)
+                         and not self._catalog_scope(query)[0])
+            if two_stage and not has_topic:
+                return []
+            semantic = self._document_semantic if has_topic else None
+            lexical = (self._document_bm25.search(query, DOCUMENT_RECALL_K, positive_only=True)
+                       if self._document_bm25 is not None else [])
+            if lexical or semantic is not None:
+                if two_stage:
+                    return [self._two_stage_document_candidates(query, depth, top_k, lexical, semantic)]
+                slots = min(PAPER_TAIL_SLOTS, depth - top_k)
+                pool = self._document_pool(query, depth, slots, lexical, semantic)
+                # 只有语义候选时，沿用原来普通 Dense 路径的重排融合配置。
+                weight = self.base.dense_rrf_weight if not lexical else 0.0
+                return [_BranchInput(query, "document_recall", pool, dense_rrf_weight=weight)]
+            if self._document_bm25 is not None:
+                safe_record(resolve_recorder(self.trace_recorder), "retrieval.document_recall", document_ids=[])
         return []
+
+    def _hybrid_candidates(self, query: str, depth: int) -> _BranchInput:
+        """为两路各保留 depth 个召回位置，合并后最多重排 depth 个实际原文块。"""
+        assert self._bounded_lexical is not None
+        dense = self.dense_retriever.retrieve(query, top_k=depth)
+        lexical = self._bounded_lexical(query, depth)
+        candidates: dict[str, Candidate] = {item.chunk.chunk_id: item for item in dense}
+        scores = {item.chunk.chunk_id: 1 / (RRF_RANK_CONSTANT + item.rank) for item in dense}
+        for item in lexical:
+            chunk_id = item.chunk.chunk_id
+            # 双路命中保留真实 Dense 名次。纯 BM25 命中携带自己的词项名次。
+            candidates.setdefault(chunk_id, item)
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (RRF_RANK_CONSTANT + item.rank)
+        # 稳定排序使融合分同分时延续 Dense 的插入顺序。
+        pool = sorted(candidates.values(), key=lambda item: scores[item.chunk.chunk_id], reverse=True)[:depth]
+        lexical_only = sum(isinstance(item, LexicalRetrievedChunk) for item in pool)
+        recorder = resolve_recorder(self.trace_recorder)
+        safe_record(
+            recorder, "retrieval.hybrid_candidates",
+            dense_count=len(dense), lexical_count=len(lexical), fused_count=len(pool),
+            overlap_count=len(dense) + len(lexical) - len(candidates), lexical_only_count=lexical_only,
+            **({
+                "dense_chunk_ids": [item.chunk.chunk_id for item in dense],
+                "lexical_chunk_ids": [item.chunk.chunk_id for item in lexical],
+                "fused_chunk_ids": [item.chunk.chunk_id for item in pool],
+            } if getattr(recorder, "tool_details", False) or getattr(recorder, "full_ranking", False) else {}),
+        )
+        return _BranchInput(query, "hybrid", pool, lexical_only)
+
+    def _two_stage_document_candidates(
+        self, query: str, depth: int, top_k: int, lexical_documents: list[str],
+        semantic: DocumentSemanticIndex | None,
+    ) -> _BranchInput:
+        """先选文，再在每篇内独立补段。保留全库候选前排和原重排总预算。"""
+        vector = self.dense_retriever.embedding_provider.embed_query(query)
+        dense = self.dense_retriever.vector_store.search(vector, depth)
+        semantic_documents = semantic.search(vector, DOCUMENT_RECALL_K) if semantic is not None else []
+        documents = round_robin([lexical_documents, semantic_documents], DOCUMENT_RECALL_K)
+        per_document = min(DOCUMENT_EVIDENCE_K, depth - top_k)
+        slots = min(per_document * len(documents), depth - top_k)
+        # 保留全库前排，并为每篇已选文档保护一条最佳全库命中。
+        # 不能按文档身份保护所有旧块：同篇占满候选时会把补段名额压到零。
+        shortlisted = set(documents)
+        protected = {hit.chunk.chunk_id for hit in dense[:depth - slots]}
+        represented = set()
+        for hit in dense:
+            document_id = hit.chunk.document_id
+            if document_id in shortlisted and document_id not in represented:
+                protected.add(hit.chunk.chunk_id)
+                represented.add(document_id)
+        slots = min(slots, depth - len(protected))
+        bm25_k = min(self.bm25_k, per_document // 2) if not has_cjk(query) else 0
+        local: dict[str, Sequence[Candidate]] = {}
+        lexical_ids: set[str] = set()
+        for document_id in documents if slots else ():
+            hits, lexical_count = self._scoped_pool(
+                query, document_id, query_embedding=vector,
+                dense_k=per_document - bm25_k, bm25_k=bm25_k,
+            )
+            local[document_id] = hits
+            if lexical_count:
+                lexical_ids.update(hit.chunk.chunk_id for hit in hits[-lexical_count:])
+        dense_ids = {hit.chunk.chunk_id for hit in dense}
+        by_id = {hit.chunk.chunk_id: hit for hits in local.values() for hit in hits if hit.chunk.chunk_id not in dense_ids}
+        lanes = [
+            [hit.chunk.chunk_id for hit in hits if hit.chunk.chunk_id in by_id] for hits in local.values()
+        ]
+        selected = round_robin(lanes, slots)
+        evictable = [hit.chunk.chunk_id for hit in reversed(dense) if hit.chunk.chunk_id not in protected]
+        evictions = max(0, len(dense) + len(selected) - depth)
+        replaced = set(evictable[:evictions])
+        pool = [hit for hit in dense if hit.chunk.chunk_id not in replaced]
+        pool.extend(by_id[chunk_id] for chunk_id in selected)
+        recorder = resolve_recorder(self.trace_recorder)
+        safe_record(
+            recorder, "retrieval.document_recall", mode="two_stage", document_ids=documents,
+            lexical_document_ids=lexical_documents, semantic_document_ids=semantic_documents,
+            rerank_budget=depth, tail_slots=slots, dense_count=len(dense),
+            added_chunk_ids=selected, replaced_chunk_ids=[hit.chunk.chunk_id for hit in dense if hit.chunk.chunk_id in replaced],
+            **({"scoped_chunk_ids": {
+                doc: [hit.chunk.chunk_id for hit in hits] for doc, hits in local.items()
+            }} if getattr(recorder, "tool_details", False) or getattr(recorder, "full_ranking", False) else {}),
+        )
+        lexical_only = sum(chunk_id in lexical_ids for chunk_id in selected)
+        return _BranchInput(query, "document_recall", pool, lexical_only, dense_rrf_weight=self.base.dense_rrf_weight)
+
+    def _document_pool(
+        self, query: str, depth: int, slots: int, lexical_documents: list[str], semantic: DocumentSemanticIndex | None,
+    ) -> list[RetrievedChunk]:
+        """用同一向量查全库和各候选文档，去重后的新段落只使用尾部配额。"""
+        vector = self.dense_retriever.embedding_provider.embed_query(query)
+        store = self.dense_retriever.vector_store
+        dense = store.search(vector, depth)
+        semantic_documents = semantic.search(vector, DOCUMENT_RECALL_K) if semantic is not None else []
+        papers = list(dict.fromkeys((*lexical_documents, *semantic_documents)))
+        seen = {hit.chunk.chunk_id for hit in dense}
+        scoped = [store.search(vector, slots, document_id=paper) for paper in papers]
+        branches = [[hit for hit in hits if hit.chunk.chunk_id not in seen] for hits in scoped]
+        by_id = {hit.chunk.chunk_id: hit for branch in branches for hit in branch}
+        added = round_robin([[hit.chunk.chunk_id for hit in branch] for branch in branches], slots)
+        keep = depth - len(added)
+        recorder = resolve_recorder(self.trace_recorder)
+        safe_record(
+            recorder, "retrieval.document_recall",
+            document_ids=papers, lexical_document_ids=lexical_documents, semantic_document_ids=semantic_documents,
+            rerank_budget=depth, tail_slots=slots, dense_count=len(dense),
+            duplicate_document_count=len(lexical_documents) + len(semantic_documents) - len(papers),
+            duplicate_chunk_count=sum(map(len, scoped)) - len(by_id),
+            budget_skipped_chunk_count=len(by_id) - len(added), added_chunk_ids=added,
+            replaced_chunk_ids=[hit.chunk.chunk_id for hit in dense[keep:]],
+            **({"scoped_chunk_ids": {
+                document_id: [hit.chunk.chunk_id for hit in hits]
+                for document_id, hits in zip(papers, scoped, strict=True)
+            }} if getattr(recorder, "tool_details", False) or getattr(recorder, "full_ranking", False) else {}),
+        )
+        return [*dense[:keep], *(by_id[chunk_id] for chunk_id in added)]
 
     def _named_paper(self, clause: str) -> str | None:
         """仅当子句能唯一定位一篇论文时，返回其索引身份。"""
-        if self._paper_names is None:
-            return None
-        papers = {self._paper_aliases[m.group().casefold()] for m in self._paper_names.finditer(clause)}
-        return next(iter(papers)) if len(papers) == 1 else None
-
-    def _parallel_papers(self, query: str) -> tuple[str, ...]:
-        """仅对同一句中明确要求分别回答两篇已识别论文的问题保留两个范围。"""
-        if self._paper_names is None:
-            return ()
-        matches = list(self._paper_names.finditer(query))
-        papers = tuple(dict.fromkeys(self._paper_aliases[m.group().casefold()] for m in matches))
-        if len(papers) != 2:
-            return ()
-        if _PARALLEL_PAPER_MARKER.search(query) or _AFTER_PAPER_EACH.match(query, matches[-1].end()):
-            return papers
-        return ()
+        return self._sources.soft_document(clause)
 
     def retrieve_for_recovery(self, query: str) -> list[RerankedRetrievedChunk]:
         """单要点补证时，用术语命中替换少量 Dense 尾部位置，重排预算与分数口径不变。"""
@@ -593,38 +799,42 @@ class ClauseBranchRetriever:
         if not lexical_slots or split_clauses(query) is not None:
             return self.retrieve(query)
         pool, added = self._single_lexical_pool(query, depth, lexical_slots)
-        ranked = self._rerank(query, "recovery", pool, added).ranked
+        ranked = self._rerank(
+            query, "recovery", pool, added, trace_recorder=resolve_recorder(self.trace_recorder),
+        ).ranked
         return ranked[:self.base.final_top_k]
 
     def _single_lexical_slots(self, query: str, depth: int, *, allow_cjk: bool = False) -> int:
         """保持 Dense 前部，且只对当前词项索引适用的查询预留候选位置。"""
-        if self.bm25 is None or (not allow_cjk and has_cjk(query)):
+        if (self.bm25 is None and self._bounded_lexical is None) or (not allow_cjk and has_cjk(query)):
             return 0
         return max(0, min(self.bm25_k, depth - self.base.final_top_k))
 
     def _single_lexical_pool(
         self, query: str, depth: int, lexical_slots: int, *,
         preserve_dense: bool = False, lexical_query: str | None = None,
-    ) -> tuple[list[RetrievedChunk], int]:
-        """追加正分 BM25 命中时保护完整 Dense 前缀；实验补证仍可在原配额内替换尾部。"""
-        assert self.bm25 is not None
-        ranking = self.base.dense_retriever.retrieve(query, top_k=self.dense_depth)
-        by_id = {item.chunk.chunk_id: item for item in ranking}
-        protected_depth = depth if preserve_dense else depth - lexical_slots
-        protected = {item.chunk.chunk_id for item in ranking[:protected_depth]}
-        lexical = [
-            by_id[key] for key in self.bm25.search(lexical_query or query, self.bm25_k, positive_only=True)
-            if key not in protected
-        ][:lexical_slots]
-        lexical_ids = {item.chunk.chunk_id for item in lexical}
-        dense = [item for item in ranking if item.chunk.chunk_id not in lexical_ids]
+    ) -> tuple[Sequence[Candidate], int]:
+        """只用当前 Dense 前缀之外的正分词项候选追加或替换尾部。"""
+        limit = depth if self._bounded_lexical is not None else self.dense_depth
+        ranking = self.base.dense_retriever.retrieve(query, top_k=limit)
+        dense = ranking[:depth]
+        exclude = [item.chunk.chunk_id for item in dense]
+        term_query = lexical_query or query
+        lexical: Sequence[Candidate]
+        if self._bounded_lexical is not None:
+            lexical = self._bounded_lexical(term_query, lexical_slots, exclude=exclude)
+        else:
+            assert self.bm25 is not None
+            remainder = {item.chunk.chunk_id: item for item in ranking[depth:]}
+            ids = self.bm25.search(term_query, lexical_slots, positive_only=True, allowed_ids=set(remainder))
+            lexical = [remainder[item] for item in ids]
         dense_depth = depth if preserve_dense else depth - len(lexical)
-        return dense[:dense_depth] + lexical, len(lexical)
+        return [*dense[:dense_depth], *lexical], len(lexical)
 
     def _clause_pool(
         self, clause: str, paper: str | None = None, *, dense_k: int | None = None,
         bm25_k: int | None = None,
-    ) -> tuple[list[RetrievedChunk], int]:
+    ) -> tuple[Sequence[Candidate], int]:
         """按原配额召回。唯一识别到论文时，仅用该论文的候选替换 Dense 尾部。"""
         dense_k = self.clause_pool_k if dense_k is None else dense_k
         bm25_k = self.bm25_k if bm25_k is None else bm25_k
@@ -632,6 +842,8 @@ class ClauseBranchRetriever:
         if paper is None and not use_lexical:
             # 纯 Dense 子句只取配额内的块。Exact Dense 仍计算全库相似度，省去其余块的排序和对象构造。
             return self.base.dense_retriever.retrieve(clause, top_k=min(dense_k, self.dense_depth)), 0
+        if self._bounded_lexical is not None:
+            return self._bounded_clause_pool(clause, paper, dense_k, bm25_k if use_lexical else 0)
 
         ranking = self.base.dense_retriever.retrieve(clause, top_k=self.dense_depth)
         dense = list(ranking[:dense_k])
@@ -639,6 +851,7 @@ class ClauseBranchRetriever:
         lexical = []
         bm25_ids = []
         if use_lexical:
+            # 本地历史评测沿用全库词项前缀和真实 Dense 名次，远端补位使用过滤后的查询。
             by_id = {item.chunk.chunk_id: item for item in ranking}
             dense_ids = {item.chunk.chunk_id for item in dense}
             bm25_ids = self.bm25.search(clause, self.bm25.size if paper and slots else bm25_k)
@@ -655,35 +868,97 @@ class ClauseBranchRetriever:
             dense[-slots:] = (additions + dense[-slots:])[:slots]
         return dense + lexical, len(lexical)
 
+    def _bounded_clause_pool(
+        self, query: str, paper: str | None, dense_k: int, lexical_k: int,
+    ) -> tuple[list[Candidate], int]:
+        """只取整题前缀及可选的同论文补充，沿用既有的重排和证据融合预算。"""
+        assert self._bounded_lexical is not None
+        retriever = self.dense_retriever
+        vector = retriever.embedding_provider.embed_query(query)
+        dense: list[Candidate] = list(retriever.vector_store.search(vector, dense_k))
+        dense_ids = {hit.chunk.chunk_id for hit in dense}
+        # 在词项 Top-K 截断之前排除 Dense，重合文档无需占用词项配额。
+        lexical = self._bounded_lexical(query, lexical_k, exclude=sorted(dense_ids)) if lexical_k else []
+        slots = min(PAPER_TAIL_SLOTS, len(dense) // 5)
+        if paper and slots:
+            existing_ids = dense_ids | {item.chunk.chunk_id for item in lexical}
+            preferred = retriever.vector_store.search(vector, dense_k, document_id=paper)
+            additions: list[Candidate] = [hit for hit in preferred if hit.chunk.chunk_id not in existing_ids]
+            if lexical_k and len(additions) < slots:
+                exclude = existing_ids | {hit.chunk.chunk_id for hit in preferred}
+                additions.extend(self._bounded_lexical(
+                    query, min(lexical_k, slots - len(additions)), document_id=paper, exclude=sorted(exclude),
+                ))
+            dense[-slots:] = (additions + dense[-slots:])[:slots]
+        candidates = dense + lexical
+        return candidates, sum(isinstance(item, LexicalRetrievedChunk) for item in candidates)
+
+    def _rank_branches(
+        self, inputs: Sequence[_BranchInput], top_k: int, recorder: TraceRecorder | None,
+    ) -> list[_Branch]:
+        """限时多分支依次各评一批；单路与不限时检索仍可连续执行所有批次。"""
+        if len(inputs) == 1 or not has_rerank_deadline():
+            return [
+                self._rerank(b.query, b.kind, b.pool, b.bm25_count, reranker=b.reranker,
+                             with_paper_context=b.with_paper_context, dense_rrf_weight=b.dense_rrf_weight,
+                             final_top_k=top_k, trace_recorder=recorder)
+                for b in inputs
+            ]
+        scorers = [b.reranker or self.reranker for b in inputs]
+        for scorer in set(scorers):
+            scorer.reset_timing()
+        scores: list[list[float]] = [[] for _ in inputs]
+        batches = [(i, scorer.score_batches(
+            b.query, [hit.chunk for hit in b.pool],
+            passage_text=paper_passage if b.with_paper_context else self.base.passage_text,
+        )) for i, (b, scorer) in enumerate(zip(inputs, scorers, strict=True))]
+        # 已逐项指名不同论文时，整题分支只是补充召回。先轮转必答项；
+        # 剩余时间再评分整题，原有整题候选始终参与最终融合。
+        scopes = [b.document_id for b in inputs[:-1]]
+        separate_papers = (inputs[-1].kind == "original" and len(scopes) >= 2
+                           and None not in scopes and len(set(scopes)) == len(scopes))
+        groups = (batches[:-1], batches[-1:]) if separate_papers else (batches,)
+        try:
+            for group in groups:
+                queue = deque(group)
+                while queue:
+                    i, iterator = queue.popleft()
+                    batch = next(iterator, None)
+                    if batch is not None:
+                        scores[i].extend(batch)
+                        queue.append((i, iterator))
+        except Exception as exc:
+            raise RerankerError("learned reranker failed") from exc
+        branches = []
+        for b, values in zip(inputs, scores, strict=True):
+            prefix = [hit.chunk for hit in b.pool[:len(values)]]
+            ranked = merge_candidate_ranks(
+                b.query, b.pool, rank_scored_candidates(prefix, values), dense_rrf_weight=b.dense_rrf_weight,
+                final_top_k=top_k, trace_recorder=recorder,
+            )
+            branches.append(_Branch(b.kind, len(b.pool) - b.bm25_count, b.bm25_count, ranked))
+        return branches
+
     def _rerank(
         self,
         branch_query: str,
         kind: str,
-        pool: list[RetrievedChunk],
+        pool: Sequence[Candidate],
         bm25_count: int,
         *,
         reranker: LearnedReranker | None = None,
         with_paper_context: bool = False,
+        dense_rrf_weight: float = 0.0,
+        final_top_k: int | None = None,
+        trace_recorder: TraceRecorder | None = None,
     ) -> _Branch:
         """用本分支查询重排，保留原块及 Dense 名次。"""
 
-        try:
-            chunks = [item.chunk for item in pool]
-            # 显式论文分支及独立的重排输入实验共用同一个原文渲染函数。
-            passage_text = paper_passage if with_paper_context else self.base.passage_text
-            reranked = (reranker or self.base.reranker).rerank(branch_query, chunks, passage_text=passage_text)
-        except Exception as exc:
-            # As in DenseRerankerRetriever: never fall back to an unreranked order.
-            raise RerankerError("learned reranker failed") from exc
-        by_id = {item.chunk.chunk_id: item for item in pool}
-        ranked = [
-            RerankedRetrievedChunk(
-                chunk=item.chunk,
-                rank=item.rank,
-                candidate_rank=by_id[item.chunk.chunk_id].rank,
-                similarity_score=by_id[item.chunk.chunk_id].similarity_score,
-                reranker_score=item.relevance_score,
-            )
-            for item in reranked
-        ]
+        ranked = rerank_candidates(
+            branch_query, pool, reranker or self.base.reranker,
+            passage_text=paper_passage if with_paper_context else self.base.passage_text,
+            dense_rrf_weight=dense_rrf_weight,
+            final_top_k=final_top_k,
+            trace_recorder=trace_recorder,
+        )
         return _Branch(kind, len(pool) - bm25_count, bm25_count, ranked)

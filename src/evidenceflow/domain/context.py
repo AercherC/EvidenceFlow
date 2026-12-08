@@ -12,15 +12,25 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from evidenceflow.domain.answer import SourceReference
 from evidenceflow.domain.chunk import DocumentChunk
 
-ContextOrigin = Literal["retrieval", "opened_neighborhood", "conversation_memory"]
+ContextOrigin = Literal["retrieval", "opened_neighborhood", "opened_section", "opened_page", "conversation_memory"]
+
+
+def render_passage(source: SourceReference, content: str) -> str:
+    """完整上下文与题项视图共用来源头，筛选证据时保留原标签和页码。"""
+    lines = [source.source_label, f"File: {source.file_name}"]
+    if source.page_start is not None:
+        pages = str(source.page_start)
+        if source.page_start != source.page_end:
+            pages += f"-{source.page_end}"
+        lines.append(f"Pages: {pages}")
+    return "\n".join([*lines, "Content:", content])
 
 
 class ContextEvidence(BaseModel):
     """One candidate handed to the Context builder, with an explicit evidence origin.
 
     ``retrieval`` requires a real ``retrieval_rank`` from the production retriever.
-    ``opened_neighborhood`` must not carry a rank or a search index: those would be invented scores
-    or positions for a Chunk that was never retrieved.
+    回读的邻块和章节块都没有检索名次或轮次。
     """
 
     model_config = ConfigDict(frozen=True)
@@ -28,7 +38,7 @@ class ContextEvidence(BaseModel):
     chunk: DocumentChunk = Field(description="要被完整纳入 Context 的真实 Chunk。")
     origin: ContextOrigin = Field(
         default="retrieval",
-        description="证据来自检索、邻域阅读或已经核对的会话原文。",
+        description="证据来自检索、邻域或章节回读、已核对的会话原文。",
     )
     search_index: int | None = Field(
         default=None,
@@ -38,7 +48,7 @@ class ContextEvidence(BaseModel):
     retrieval_rank: int | None = Field(
         default=None,
         ge=1,
-        description="该 Chunk 的真实检索名次；opened 邻域没有名次，为 None。",
+        description="该 Chunk 的真实检索名次；回读原文的名次为 None。",
     )
 
     @model_validator(mode="after")
@@ -65,10 +75,13 @@ class ContextEntry(BaseModel):
     retrieval_rank: int | None = Field(
         default=None,
         ge=1,
-        description="该 Chunk 的原始融合检索名次；opened 邻域没有名次。",
+        description="该 Chunk 的实际融合名次或补答所用的原题项分支名次；回读原文无名次。",
     )
     chunk_id: str = Field(min_length=1, description="被完整纳入的 Chunk 稳定身份。")
     content: str = Field(description="未经截断或改写的完整 Chunk 正文。")
+    heading_path: str | None = Field(default=None, description="来源章节，用于区分本篇研究与相关工作。")
+    table_id: str | None = Field(default=None, description="已按坐标对齐的表体所属表题元素。")
+    table_ambiguous_rows: tuple[str, ...] = Field(default=(), description="整表中不唯一的行名别名，分块后也不得据局部命中取值。")
     source_reference: SourceReference = Field(
         description="与当前标签及 Chunk 一一对应的精简来源映射。"
     )
@@ -78,7 +91,7 @@ class ContextEntry(BaseModel):
     )
     origin: ContextOrigin = Field(
         default="retrieval",
-        description="该条目的证据来源；opened_neighborhood 不携带任何伪造检索分数。",
+        description="该条目的证据来源；回读条目没有检索名次。",
     )
     search_index: int | None = Field(
         default=None,

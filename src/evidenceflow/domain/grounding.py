@@ -2,11 +2,64 @@
 
 import re
 import unicodedata
+from decimal import Decimal
+
+# 数值身份按原有验证规则规范化，序号和引文标签不算请求的实值。
+_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w])")
+_ENUMERATION = re.compile(r"(?:^|\s)\(?\d\)|^\s*\d\.(?=\s)")
+_THOUSANDS_GROUPED = re.compile(r"(?<![\d.])(?<!\d,)\d{1,3}(?:,\d{3})+(?!,?\d)")
+_CITATION = re.compile(r"\[S\d+\]")
+_SPELLED_QUANTITY = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
+    r"fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)\b|[〇零一二两三四五六七八九十百千万亿]",
+    re.IGNORECASE,
+)
+
+
+def numbers_in(text: str) -> list[str]:
+    """抽取去重后的数字，供答案核验与证据实值检查共用。"""
+    text = unicodedata.normalize("NFKC", _CITATION.sub("", text))
+    text = _ENUMERATION.sub(" ", text)
+    text = _THOUSANDS_GROUPED.sub(lambda m: m.group(0).replace(",", ""), text)
+    return list(dict.fromkeys(_NUMBER.findall(text)))
+
+
+def contains_quantity(text: str) -> bool:
+    """原文须给出数字或拼写数量；公式变量本身不能作为参数取值。"""
+    return bool(numbers_in(text) or _SPELLED_QUANTITY.search(text))
+
+
+# 只检查直接列出的表值，保留负号、指数与百分号；公式、推导和自然语言数量解释沿用原合同。
+_LITERAL = r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?(?![A-Za-z0-9_]|\.\d)"
+_VALUE_LIST = re.compile(rf"{_LITERAL}(?:\s*(?:,\s*(?:and\b)?|、|和|及|\band\b)\s*{_LITERAL})+", re.I)
+_VALUE_TOKEN = re.compile(_LITERAL)
+
+
+def uncovered_list_values(text: str, excerpts: list[str]) -> list[str]:
+    """逐个绑定陈述中直接枚举的数值；不同连续摘录可共同支持同一陈述。"""
+    def normalize(value: str) -> str:
+        value = unicodedata.normalize("NFKC", value).replace("−", "-")
+        value = re.sub(r"\[(?:S?\d+(?:,\s*\d+)*)\]", " ", value)
+        return _THOUSANDS_GROUPED.sub(lambda m: m[0].replace(",", ""), value)
+
+    def identity(value: str) -> tuple[Decimal, bool]:
+        return Decimal(value.rstrip("%")), value.endswith("%")
+
+    values = [v for group in _VALUE_LIST.finditer(normalize(text)) for v in _VALUE_TOKEN.findall(group[0])]
+    if not values:
+        return []
+    supported = {identity(v) for quote in excerpts for v in _VALUE_TOKEN.findall(normalize(quote))}
+    return list(dict.fromkeys(v for v in values if identity(v) not in supported))
 
 
 def quote_in_source(quote: str, source: str) -> bool:
-    """容许 PDF 排版差异，同时保留词边界、普通连字符和数值符号。"""
-    quote, source = (unicodedata.normalize("NFKC", value) for value in (quote, source))
+    """容许 PDF 排版及英文词内撇号差异，保留词边界、连字符和数值符号。"""
+    # 只统一英文字母之间的撇号；单位、公式及包围词语的引号不能按此规则改写。
+    quote, source = (
+        re.sub(r"(?<=[A-Za-z])[‘’](?=[A-Za-z])", "'", unicodedata.normalize("NFKC", value))
+        for value in (quote, source)
+    )
     compact = " ".join(quote.split())
     if not compact:
         return False

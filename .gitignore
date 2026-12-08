@@ -13,11 +13,16 @@
 .cache/
 /data/chroma/
 /data/source_docs/
+/data/wiki/
 /artifacts/
 /work/
+/_cleanup/
 
 # 本地测试和独立评测工具。
-/tests/
+/tests/*
+!/tests/test_harness_regression.py
+!/tests/test_optional_llm_deadline.py
+!/tests/test_real_table_ingress.py
 /scripts/_e2e_io.py
 /scripts/e2e_*.py
 /scripts/rebaseline_post_promotion.py

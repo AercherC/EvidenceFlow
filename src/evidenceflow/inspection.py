@@ -60,7 +60,7 @@ def select_records(
     limit: int,
     file_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Stably pair the raw Chroma fields, filter by file, and apply the result limit."""
+    """Stably pair the raw Milvus fields, filter by file, and apply the result limit."""
 
     if limit <= 0:
         raise ValueError("limit must be positive")
@@ -71,7 +71,7 @@ def select_records(
         for chunk_id, content, metadata in zip(ids, documents, metadatas)
         if file_name is None or metadata.get("file_name") == file_name
     ]
-    # Chroma get() makes no business-ordering promise; sorting by the stable chunk_id makes
+    # Milvus get() makes no business-ordering promise; sorting by the stable chunk_id makes
     # repeated checks and tests easier.
     return sorted(records, key=lambda item: item["chunk_id"])[:limit]
 

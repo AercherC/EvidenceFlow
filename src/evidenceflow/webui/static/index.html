@@ -7,7 +7,7 @@
   <title>EvidenceFlow · 论文证据工作台</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png">
   <link rel="stylesheet" href="/assets/workspace.css">
-  <script type="module" src="/assets/workspace.js"></script>
+  <script type="module" src="/assets/workspace.js?v=answer-playback"></script>
 </head>
 <body>
   <header class="masthead">
@@ -126,12 +126,16 @@
               <span id="document-scope-label"></span><span class="icon i-close" aria-hidden="true"></span>
             </button>
             <textarea id="question" name="question" rows="2" placeholder="问一个论文相关的问题…" aria-label="问题" required></textarea>
+            <div class="composer-models" id="composer-models" hidden>
+              <select id="composer-model" aria-label="本轮模型" title="本轮模型"></select>
+              <select id="composer-thinking" aria-label="本轮思考强度" title="本轮思考强度"></select>
+            </div>
             <div class="composer-controls">
               <button type="button" class="corpus-button" id="composer-library" title="查看当前检索的文档">
                 <span class="icon i-books" aria-hidden="true"></span>本地论文库
               </button>
               <button class="button primary send-button" id="send-question" type="submit" disabled>
-                <span>发送</span><span class="icon i-arrow-up" aria-hidden="true"></span>
+                <span id="send-label">发送</span><span class="icon i-arrow-up" aria-hidden="true"></span>
               </button>
               <button class="button secondary send-button" id="stop-question" type="button" title="在当前步骤结束后停止" hidden>
                 <span class="icon i-stop" aria-hidden="true"></span><span id="stop-label">停止</span>
@@ -202,12 +206,11 @@
           </header>
           <form class="library-card agent-settings" id="agent-settings-form">
             <div class="settings-fields">
-              <label>检索轮数 <input id="setting-searches" type="number" min="1" max="3" step="1"><small>包含首轮检索。</small></label>
-              <label>相邻原文阅读次数 <input id="setting-opens" type="number" min="0" max="20" step="1"></label>
-              <label>每轮截止时间（秒） <input id="setting-deadline" type="number" min="0.1" max="600" step="any"></label>
+              <label>检索上限 <input id="setting-searches" type="number" min="1" step="1"><small>包含首轮检索和按缺口补搜。</small></label>
+              <label>原文回读上限 <input id="setting-opens" type="number" min="0" step="1"><small>用于回读邻块或章节。</small></label>
               <label class="settings-check"><input id="setting-memory" type="checkbox" checked> 复用会话证据</label>
             </div>
-            <p class="inline-note">留空使用服务默认值。保存后从下一轮提问生效。</p>
+            <p class="inline-note">检索和回读上限留空时沿用服务默认值。保存后从下一轮提问生效。</p>
             <div class="import-actions">
               <button class="button primary" id="save-agent-settings" type="submit">保存设置</button>
               <button class="button secondary" id="reset-agent-settings" type="button">恢复服务默认值</button>

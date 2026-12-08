@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from evidenceflow.domain.chunk import DocumentChunk
 
+# 同版目录的标题、别名和可选摘要。保留只提供前两项的旧调用格式。
+SourceCatalogText = tuple[str | None, tuple[str, ...]] | tuple[str | None, tuple[str, ...], str | None]
+
 
 class EvidenceIndexIdentity(BaseModel):
     """Identity of the one index a navigation result was read from.
@@ -20,7 +23,7 @@ class EvidenceIndexIdentity(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    collection_name: str = Field(min_length=1, description="被读取的 Chroma Collection 名称。")
+    collection_name: str = Field(min_length=1, description="被读取的 Milvus Collection 名称。")
     index_signature: str | None = Field(
         default=None,
         min_length=1,
@@ -34,12 +37,6 @@ class EvidenceIndexIdentity(BaseModel):
         )
     )
 
-    @property
-    def is_managed(self) -> bool:
-        """Whether a lifecycle pointer (and therefore a signature) governs this index."""
-
-        return self.governance in {"lifecycle_active", "lifecycle_staging"}
-
 
 class IndexedDocument(BaseModel):
     """可浏览的索引文档，页码范围仅覆盖已索引片段。"""
@@ -49,6 +46,20 @@ class IndexedDocument(BaseModel):
     chunk_count: int
     page_start: int | None
     page_end: int | None
+    title: str | None = Field(default=None, description="同版本目录登记的来源标题。")
+    aliases: tuple[str, ...] = Field(default=(), description="来源登记的可核验名称，例如 arXiv ID。")
+    abstract: str | None = Field(default=None, exclude=True, description="检索装配使用的目录摘要。")
+
+
+class IndexedSection(BaseModel):
+    """章节目录只提供导航身份，标题不作为回答证据。"""
+
+    model_config = ConfigDict(frozen=True)
+    chunk_id: str
+    document_id: str
+    heading_path: str
+    chunk_index: int
+    end_index: int
 
 
 class EvidenceNeighborhood(BaseModel):

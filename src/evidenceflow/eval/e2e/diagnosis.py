@@ -131,9 +131,11 @@ class E2EObservation(ContractModel):
         default=None, description="实际参与重排的去重候选；None 表示旧观测或检索器未提供完整候选。",
     )
     final_top_k: int = Field(gt=0, description="线上交给 Context 的最终深度。")
-    context_chunk_ids: list[str] = Field(description="完整纳入 BuiltContext 的 chunk，按标签顺序。")
+    context_chunk_ids: list[str] = Field(description="生成时实际可见的原文块，仅检索时为装入上下文的块。")
     generation_ran: bool = Field(description="False = --retrieval-only，只观测检索与上下文层。")
     status: AnswerStatus | None = None
+    clarification_required: bool = Field(default=False, description="有据澄清，单列统计且不计作答对或正确拒答。")
+    unverified_parts: tuple[int, ...] = Field(default=(), description="因预算未完成核验的题号，不计为整题通过。")
     answer: str | None = None
     source_chunk_ids: list[str] = Field(default_factory=list, description="最终回答实际引用的 chunk。")
     error_type: str | None = Field(default=None, description="生成或引用阶段抛出的异常类名。")
@@ -312,7 +314,7 @@ def _question_layer(
 
     if observation.error_type is not None:
         return _ERROR_LAYERS.get(observation.error_type, "ERROR")
-    status_matches = answer_status_matches(
+    status_matches = not observation.clarification_required and not observation.unverified_parts and answer_status_matches(
         case.expected_status,
         observation.status,
         acceptable_abstention=case.acceptable_abstention,

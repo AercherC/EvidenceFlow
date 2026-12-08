@@ -1,21 +1,21 @@
-"""把现有同步证据 Agent 暴露为只读 HTTP 服务，限制每进程问答并发。"""
+"""把同步证据 Agent 暴露为只读 HTTP 服务，支持本地或跨进程执行准入。"""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer
 
 from evidenceflow.agent.adaptive import AdaptiveActionError, AdaptiveAgentAnswer, AdaptiveAgentService
 from evidenceflow.agent.policy import DeadlineExceeded
 from evidenceflow.agent.result import TerminationReason
 from evidenceflow.citation import CitationValidationError
+from evidenceflow.concurrency import AskExecutor, AskRejected
 from evidenceflow.config import Settings
 from evidenceflow.domain.answer import SourceReference
 from evidenceflow.domain.evidence import EvidenceIndexIdentity
@@ -23,16 +23,19 @@ from evidenceflow.domain.generation import AnswerStatus
 from evidenceflow.generation import GenerationContractError
 from evidenceflow.knowledge import ActiveCollectionError
 from evidenceflow.llm import LLMRequestError
+from evidenceflow.retrieval.evidence_navigation import UnknownChunkError
 from evidenceflow.retrieval.exact_dense import ExactDenseIndexError
+from evidenceflow.retrieval.milvus_dense import MilvusSnapshotError
 
 logger = logging.getLogger(__name__)
 
 
 class AskRequest(BaseModel):
-    """问答接口接收单个非空问题，去除首尾空白。"""
+    """接收非空问题，可显式指定当前发布索引中的文档 ID。"""
 
     model_config = ConfigDict(extra="forbid")
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    document_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
 
 
 class CitedAnswer(BaseModel):
@@ -41,8 +44,23 @@ class CitedAnswer(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     query: str
     status: AnswerStatus
+    clarification_required: bool = Field(default=False, description="需用户澄清对象，兼容原有回答状态。")
     answer: str
+    missing_parts: tuple[int, ...] | None = Field(
+        default=None, description="缺证的题号从 1 开始。null 表示未逐项检查。",
+    )
+    unverified_parts: tuple[int, ...] = Field(default=(), description="本轮未完成核验的题号。")
     sources: list[SourceReference]
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        """仅在发生澄清或核验未完成时扩展旧版响应。"""
+        payload = handler(self)
+        if not self.clarification_required:
+            payload.pop("clarification_required", None)
+        if not self.unverified_parts:
+            payload.pop("unverified_parts", None)
+        return payload
 
 
 class AskUsage(BaseModel):
@@ -65,58 +83,34 @@ class AskResponse(BaseModel):
 
 
 class ReadyResponse(BaseModel):
-    """就绪探针返回该进程已加载的非空索引身份。"""
+    """索引已加载且配置的协调服务具备租约操作能力时，返回当前索引身份。"""
 
     status: Literal["ready"] = "ready"
     index: EvidenceIndexIdentity
 
 
-class _AskPool:
-    """在事件循环内管理准入，把整次同步问答交给同一工作线程。"""
+class _AskPool(AskExecutor):
+    """给 HTTP 入口的问答执行池绑定同一个只读快照。"""
 
     def __init__(self, settings: Settings, service: AdaptiveAgentService) -> None:
+        shared_slots = None
+        if settings.api_redis_url is not None:
+            from evidenceflow.runtime import build_api_shared_slots
+
+            shared_slots = build_api_shared_slots(settings)
+        super().__init__(settings, shared_slots=shared_slots)
         self.service = service
         self.index = service.tools.identity
-        self.executor = ThreadPoolExecutor(max_workers=settings.api_max_concurrent_requests)
-        self.slots = asyncio.Semaphore(settings.api_max_concurrent_requests)
-        self.capacity = settings.api_max_concurrent_requests + settings.api_max_queued_requests
-        self.queue_timeout = settings.api_queue_timeout_seconds
-        self.admitted = 0
 
-    async def run(self, query: str) -> AdaptiveAgentAnswer:
-        """超出容量立即拒绝，排队超时无需启动 Agent。"""
-
-        if self.admitted >= self.capacity:
-            raise HTTPException(status_code=503, detail="capacity_exceeded")
-        # 检查和记账之间不让出事件循环，后续请求看到的是完整的在途与排队数。
-        self.admitted += 1
-        try:
-            async with asyncio.timeout(self.queue_timeout):
-                await self.slots.acquire()
-        except TimeoutError:
-            self.admitted -= 1
-            raise HTTPException(status_code=503, detail="queue_timeout") from None
-        except BaseException:
-            self.admitted -= 1
-            raise
-
-        try:
-            work = asyncio.get_running_loop().run_in_executor(self.executor, self.service.run, query)
-        except BaseException:
-            self.slots.release()
-            self.admitted -= 1
-            raise
-        # HTTP 任务取消时，同步推理仍可能在运行。只在实际退出后释放名额。
-        work.add_done_callback(self._finish)
-        return await asyncio.shield(work)
-
-    def _finish(self, work: asyncio.Future[AdaptiveAgentAnswer]) -> None:
-        """归还名额，同时接收客户端离开后产生的异常。"""
-
-        self.slots.release()
-        self.admitted -= 1
-        if not work.cancelled():
-            work.exception()
+    async def run(self, query: str, *, document_id: str | None = None) -> AdaptiveAgentAnswer:
+        """在同一线程内执行整轮问答，沿用显式选择的文档范围。"""
+        run = (
+            partial(self.service.run, query)
+            if document_id is None
+            else partial(self.service.run, query, document_id=document_id)
+        )
+        work = await self.submit(run)
+        return await work
 
 
 def create_app(
@@ -149,7 +143,7 @@ def create_app(
             pool = app.state.ask_pool
             app.state.ask_pool = None
             if pool is not None:
-                await asyncio.to_thread(pool.executor.shutdown)
+                await pool.close()
 
     app = FastAPI(title="EvidenceFlow API", version="1", lifespan=lifespan)
     app.state.ask_pool = None
@@ -168,17 +162,21 @@ def create_app(
 
         return {"status": "ok"}
 
-    @app.get("/readyz", responses={503: {"description": "索引未就绪"}})
+    @app.get("/readyz", responses={503: {"description": "索引未就绪或 Redis 协调不可用"}})
     async def ready(request: Request) -> ReadyResponse:
-        """返回当前进程服务的索引快照。"""
+        """检查索引与协调依赖，队列和执行容量由问答准入判断。"""
 
-        return ReadyResponse(index=ready_pool(request).index)
+        pool = ready_pool(request)
+        if not await pool.coordination_ready():
+            raise HTTPException(status_code=503, detail="coordination_unavailable")
+        return ReadyResponse(index=pool.index)
 
     @app.post(
         "/v1/ask",
         responses={
+            404: {"description": "指定文档不在已发布版本中"},
             502: {"description": "模型请求或输出失败"},
-            503: {"description": "索引未就绪、已满载或排队超时"},
+            503: {"description": "索引、检索或协调服务不可用，或满载及排队超时"},
             504: {"description": "Agent 执行超时"},
         },
     )
@@ -187,7 +185,19 @@ def create_app(
 
         pool = ready_pool(request)
         try:
-            result = await pool.run(question.query)
+            if question.document_id is None:
+                result = await pool.run(question.query)
+            else:
+                # 选定范围在当前版本目录中校验，无需读取任何片段。
+                try:
+                    pool.service.tools.document(question.document_id)
+                except UnknownChunkError:
+                    raise HTTPException(status_code=404, detail="document_not_found") from None
+                result = await pool.run(question.query, document_id=question.document_id)
+        except AskRejected as exc:
+            raise HTTPException(status_code=503, detail=exc.reason) from None
+        except MilvusSnapshotError:
+            raise HTTPException(status_code=503, detail="milvus_unavailable") from None
         except DeadlineExceeded:
             raise HTTPException(status_code=504, detail="agent_deadline_exceeded") from None
         except LLMRequestError:

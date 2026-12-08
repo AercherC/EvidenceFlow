@@ -10,27 +10,36 @@ from pathlib import Path
 from uuid import uuid4
 
 from evidenceflow.agent.adaptive import AdaptiveActionError, AdaptiveAgentAnswer, AdaptiveAgentService
-from evidenceflow.agent.policy import AgentPolicyError, RunCancelled
+from evidenceflow.agent.policy import AgentPolicyError, DeadlineExceeded, RunCancelled
+from evidenceflow.agent.tools import EvidenceTools
 from evidenceflow.citation import CitationValidationError
 from evidenceflow.config import Settings
 from evidenceflow.domain.answer import RAGAnswer, SourceReference
-from evidenceflow.domain.evidence import EvidenceNeighborhood
+from evidenceflow.domain.evidence import EvidenceNeighborhood, IndexedDocument
 from evidenceflow.domain.generation import AnswerStatus
+from evidenceflow.domain.question import QuestionPlan, refers_to_document
 from evidenceflow.domain.trace import RunTrace, TraceEvent
 from evidenceflow.generation import GenerationContractError
+from evidenceflow.generation.preview import answer_preview
 from evidenceflow.knowledge import ActiveCollectionError, IndexPointer, LifecycleState
 from evidenceflow.llm import LLMConfigurationError, LLMRequestError
+from evidenceflow.llm.base import LLMOutputLimitError
+from evidenceflow.llm.openai_compatible import TurnModelOptions, turn_model_options
 from evidenceflow.retrieval.evidence_navigation import UnknownChunkError
 from evidenceflow.retrieval.exact_dense import ExactDenseIndexError
+from evidenceflow.retrieval.milvus_dense import MilvusConnectionError
 from evidenceflow.tracing import RunTraceRecorder, passage_identity, safe_record, trace_scope
-from evidenceflow.webui.memory import RememberedTurn, follow_up_query, normalized_question
+from evidenceflow.webui.memory import RememberedTurn, continued_rewrite, follow_up_query, normalized_question
 from evidenceflow.webui.preferences import AgentPreferences
 
 _TERMINATION_LABELS = {
     "answered": "正常回答",
     "insufficient_context": "生成判定证据不足",
+    "clarification_required": "需要澄清",
     "insufficient_evidence": "自适应判定证据不足",
     "budget_exhausted": "预算耗尽",
+    "tool_stalled": "工具结果连续重复，暂停取证",
+    "verification_incomplete": "未完成证据核验",
 }
 
 _TRACE_STATUS_LABELS = {
@@ -42,6 +51,7 @@ _TRACE_STATUS_LABELS = {
 
 _BUDGET_LABELS = {
     "llm_calls": "LLM 调用",
+    "decisions": "决策调用",
     "rerank_pairs": "重排 pair",
     "searches": "检索次数",
     "opens": "打开片段",
@@ -64,12 +74,16 @@ Builder = Callable[[Settings], AdaptiveAgentService]
 def describe_error(exc: Exception) -> str:
     """将边界异常映射到可操作的 UI 提示，省略可能含敏感值的异常消息。"""
 
+    if isinstance(exc, MilvusConnectionError) or isinstance(exc.__cause__, MilvusConnectionError):
+        return "无法连接 Milvus。请启动 Milvus 或检查 MILVUS_URI，然后刷新文档库。"
     prefixes = (
         ((ActiveCollectionError, ExactDenseIndexError), "索引配置错误，请检查当前索引后重试。"),
         (LLMConfigurationError, "LLM 配置错误，请检查服务端模型设置。"),
+        (LLMOutputLimitError, "模型服务达到生成长度限制，回答未生成完整。"),
         (LLMRequestError, "LLM 请求失败，请检查模型服务后重试。"),
         (AdaptiveActionError, "Agent 动作校验失败，请重试或调整问题。"),
-        (AgentPolicyError, "Agent 达到运行预算或时限，请缩小问题范围后重试。"),
+        (DeadlineExceeded, "本轮问答达到已配置的执行时限。"),
+        (AgentPolicyError, "本轮取证达到运行额度。可以在 Agent 设置中调整本轮预算。"),
         (GenerationContractError, "生成格式错误，请重试。"),
         (CitationValidationError, "引用校验失败，请重试。"),
     )
@@ -96,6 +110,8 @@ class WebUIResult:
     snapshot: str | None = None
     resolved_query: str | None = None
     document_id: str | None = None
+    rewrite_search_query: str | None = None
+    model_selection: dict[str, str | int | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -186,19 +202,32 @@ class RuntimeServices:
         return self.snapshot().citation_context(source, radius=radius)
 
 
+def _current_document(tools: EvidenceTools, source: SourceReference) -> IndexedDocument | None:
+    """历史引文只提供定位线索，先匹配稳定 ID，其次采用新目录中唯一的旧文件名。"""
+    try:
+        return tools.document(source.document_id)
+    except UnknownChunkError:
+        matches = [doc for doc in tools.list_documents() if doc.file_name == source.file_name]
+        return matches[0] if len(matches) == 1 else None
+
+
 def ask_question(
     services: RuntimeServices, question: str, *, on_event: Callable[[TraceEvent], None] | None = None,
+    on_preview: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     document_id: str | None = None,
     recent: Sequence[RememberedTurn] = (),
     force_search: bool = False,
     preferences: AgentPreferences | None = None,
+    model_options: TurnModelOptions | None = None,
 ) -> WebUIResult:
     """绑定执行和引文所用的快照，可指定 document_id 限定整轮召回。"""
 
     text = question.strip() if isinstance(question, str) else ""
     options = preferences or AgentPreferences()
     limits = options.effective(services.settings)
+    model = model_options.model if model_options else services.settings.llm_model
+    selection = {"model": model, "effort": model_options.effort} if model_options else None
     if not text:
         return WebUIResult(
             question="",
@@ -212,11 +241,12 @@ def ask_question(
             question=text,
             answer=RAGAnswer(
                 query=text, status=AnswerStatus.ANSWERED,
-                answer=f"当前工作台配置的问答模型是 {services.settings.llm_model}。",
+                answer=f"当前工作台配置的问答模型是 {model}。",
                 sources=[], retrieved_chunks=[],
             ),
             trace_status="completed",
             limits=limits,
+            model_selection=selection,
         )
 
     recorder = RunTraceRecorder(on_event=on_event, tool_details=True)
@@ -228,30 +258,79 @@ def ask_question(
     stopped = False
     snapshot_token: str | None = None
     resolved = text
+    question_plan = None
     try:
         snapshot = services.snapshot()
         service = snapshot.agent
+        semantic_planning = isinstance(service, AdaptiveAgentService) and service.interpret_requests
+        deadline_seconds = limits.get("deadline_seconds") if semantic_planning else None
+        deadline = service.clock() + deadline_seconds if deadline_seconds is not None else None
         snapshot_token = snapshot.token
-        previous = recent[-1] if recent else None
+        # 当前题面明确指向的论文优先，历史身份需由本次索引确认。
+        scope_tools = service.tools if isinstance(service.tools, EvidenceTools) else None
+        if scope_tools is not None:
+            question_plan = scope_tools.plan_query(text, document_id=document_id)
+        literal_plan = question_plan
+        last_turn = recent[-1] if recent else None
+        previous = last_turn if last_turn and last_turn["snapshot"] == snapshot.token else None
         sources = [SourceReference.model_validate(item) for item in previous["sources"]] if previous else []
-        inferred = None
-        if previous and (document_id is None or all(source.document_id == document_id for source in sources)):
-            resolved = follow_up_query(text, sources, previous["resolved_query"])
-            if resolved != text and len({source.document_id for source in sources}) == 1:
-                inferred = sources[0].document_id
-        if document_id is None and inferred is not None:
-            try:
-                service.tools.document_chunk(inferred, 0)
-            except UnknownChunkError:
-                pass  # 文档已从当前索引移除，仍可按题目名称搜索。
-            else:
-                document_id = inferred
+        revision = None
+        if question_plan is None or question_plan.rewrite is None:
+            revision = continued_rewrite(text, last_turn, same_snapshot=previous is not None)
+        if revision is None and scope_tools is not None and semantic_planning:
+            if cancelled is not None and cancelled():
+                raise RunCancelled()
+            with trace_scope(recorder), turn_model_options(model_options):
+                question_plan = service.plan_request(text, document_id=document_id, deadline=deadline)
+        if question_plan is not None:
+            document_id = question_plan.document_id
+        if revision is not None:
+            # 本轮显式选择优先。上一版只作为待编辑文本，所有引文都重新核对。
+            if previous is not None and document_id is None:
+                document_id = previous["document_id"]
+            topic = last_turn["rewrite_search_query"]
+            question_plan = QuestionPlan(
+                (topic,), topic, document_id=document_id, rewrite=revision,
+                answer_requirements=revision.instruction if semantic_planning else None,
+                scope_source=("explicit" if question_plan and question_plan.scope_source == "explicit" else
+                              "conversation" if document_id is not None else None),
+            )
+        writing = question_plan is not None and question_plan.rewrite is not None
+        reference = refers_to_document(text)
+        # 目录已解析出的来源前缀与独立题项范围优先，历史线索只在需要时补全。
+        has_planned_source = bool((literal_plan and literal_plan.search_query != text)
+                                  or (question_plan and any(question_plan.part_documents)))
+        has_new_topic = (
+            previous is not None and scope_tools is not None and document_id is None
+            and not reference and scope_tools.mentions_paper_name(text)
+        )
+        if (
+            previous and not writing and not has_new_topic and not has_planned_source
+            and (document_id is None or all(source.document_id == document_id for source in sources))
+        ):
+            resolved = follow_up_query(text, sources, plan=question_plan)
+            if document_id is None and resolved != text:
+                document_id = sources[0].document_id
+        elif (last_turn and previous is None and not writing and scope_tools is not None and document_id is None
+              and reference and not has_planned_source):
+            stale_sources = [SourceReference.model_validate(item) for item in last_turn["sources"]]
+            if follow_up_query(text, stale_sources, plan=question_plan) != text:
+                current = _current_document(scope_tools, stale_sources[0])
+                if current is not None:
+                    document_id = current.document_id
+                    resolved = f"关于 {current.file_name}，{text}"
+        if question_plan is not None and resolved != text:
+            # 补齐来源只改检索词与文档范围，题项仍来自未加前缀的原问。
+            question_plan = replace(
+                question_plan, search_query=resolved[:-len(text)] + question_plan.search_query, document_id=document_id,
+                scope_source=question_plan.scope_source or "conversation",
+            )
         if document_id is not None:
-            first = service.tools.document_chunk(document_id, 0)
-            safe_record(recorder, "agent.scope.selected", document_id=document_id, file_name=first.file_name)
+            document = service.tools.document(document_id)
+            safe_record(recorder, "agent.scope.selected", document_id=document_id, file_name=document.file_name)
         # trace_scope 用 ContextVar 绑定当前线程/协程的 recorder；共享组件保持无 recorder 状态，
         # 因此并发请求不会串 trace。
-        with trace_scope(recorder):
+        with trace_scope(recorder), turn_model_options(model_options), answer_preview(on_preview):
             if cancelled is not None and cancelled():
                 raise RunCancelled()
             kwargs = {}
@@ -259,12 +338,21 @@ def ask_question(
                 kwargs["cancelled"] = cancelled
             if document_id is not None:
                 kwargs["document_id"] = document_id
-            if preferences and any(value is not None for value in
-                                   (preferences.searches, preferences.opens, preferences.deadline_seconds)):
-                kwargs["run_limits"] = options.run_limits(limits)
-            if options.reuse_evidence and not force_search:
+            if question_plan is not None:
+                kwargs["question_plan"] = question_plan
+            run_limits = options.run_limits()
+            if deadline is not None:
+                remaining = deadline - service.clock()
+                if remaining <= 0:
+                    raise DeadlineExceeded("adaptive agent deadline exceeded before retrieval")
+                run_limits["deadline_seconds"] = remaining
+            if run_limits:
+                kwargs["run_limits"] = run_limits
+            if options.reuse_evidence and not force_search and not writing:
                 for turn in reversed(recent):
                     if (turn["snapshot"], turn["document_id"], turn["settings"]) != (snapshot.token, document_id, limits):
+                        continue
+                    if turn.get("model_selection") != selection:
                         continue
                     if normalized_question(turn["resolved_query"]) != normalized_question(resolved):
                         continue
@@ -274,15 +362,19 @@ def ask_question(
                         safe_record(recorder, "run.started")
                         safe_record(recorder, "agent.memory.reused", passages=[passage_identity(match.anchor) for match in matches])
                         safe_record(recorder, "run.completed")
+                        # 复用答文必须保留缺项和澄清状态；旧检查点仍表示未做逐项检查。
                         answer = RAGAnswer(query=text, status=AnswerStatus.ANSWERED, answer=turn["answer"],
+                                           missing_parts=turn.get("missing_parts"),
+                                           unverified_parts=turn.get("unverified_parts", ()),
+                                           clarification_required=turn.get("clarification_required", False),
                                            sources=refs, retrieved_chunks=[])
                         break
-                if answer is None and previous and resolved != text and previous["snapshot"] == snapshot.token:
-                    matches = [snapshot.citation_context(source) for source in sources[:3]
-                               if document_id is None or source.document_id == document_id]
-                    remembered = [match.anchor for match in matches if match is not None]
-                    if remembered:
-                        kwargs["remembered"] = remembered
+            if options.reuse_evidence and not force_search and answer is None and previous and (resolved != text or revision):
+                matches = [snapshot.citation_context(source) for source in sources[:3]
+                           if document_id is None or source.document_id == document_id]
+                remembered = [match.anchor for match in matches if match is not None]
+                if remembered:
+                    kwargs["remembered"] = remembered
             if answer is None:
                 agent = service.run(resolved, **kwargs)
                 answer = agent.answer
@@ -314,6 +406,8 @@ def ask_question(
         snapshot=snapshot_token,
         resolved_query=resolved,
         document_id=document_id,
+        rewrite_search_query=question_plan.search_query if question_plan and question_plan.rewrite else None,
+        model_selection=selection,
     )
 
 
@@ -357,6 +451,10 @@ def render_answer(result: WebUIResult) -> str:
         return f"> **处理失败**：{_md_cell(result.error)}"
     if result.answer is None:
         return "_没有可展示的回答。_"
+    if result.answer.clarification_required:
+        return f"**需要澄清**\n\n{result.answer.answer}"
+    if result.answer.unverified_parts:
+        return result.answer.answer  # 逐项正文已标记未核验原因，避免统一显示为知识库缺证。
     if result.answer.status is AnswerStatus.INSUFFICIENT_CONTEXT:
         return f"**证据不足，已拒答**\n\n{result.answer.answer}"
     return result.answer.answer
@@ -408,6 +506,8 @@ def evidence_actions(events: Sequence[TraceEvent], *, status: str = "running") -
             row = {"kind": "search", "index": index, "query": data.get("query"),
                    "document_id": data.get("document_id"),
                    "file_name": scope_names.get(data.get("document_id")), "phase": "started"}
+            if data.get("scope_chunk_id"):
+                row["scope_chunk_id"] = data["scope_chunk_id"]
             searches[index] = row
             rows.append(row)
         elif name == "retrieval.branch.planned" and searches:
@@ -417,11 +517,17 @@ def evidence_actions(events: Sequence[TraceEvent], *, status: str = "running") -
                        hit_count=data.get("hit_count", 0), passages=data.get("passages", []))
         elif name == "agent.open.started":
             row = {"kind": "open", "phase": "started"}
+            for locator in ("page", "table_number"):
+                if locator in data:
+                    row[locator] = data[locator]
             opens[data.get("open_index", 1)] = row
             rows.append(row)
         elif name == "agent.open.completed" and (row := opens.get(data.get("open_index"))):
             row.update(phase="completed", duration_ms=event.duration_ms,
                        anchor=data.get("anchor"), passages=data.get("passages", []))
+            if data.get("heading_path"):
+                # 章节回读显示实际标题与新增量，原文仍通过同版本块链接查看。
+                row.update(heading_path=data["heading_path"], new_count=len(data["new_chunk_ids"]))
         elif name == "agent.memory.reused":
             rows.append({"kind": "reuse", "phase": "completed", "passages": data.get("passages", [])})
         elif name == "context.completed":
@@ -440,11 +546,13 @@ def progress_steps(events: Sequence[TraceEvent], *, status: str = "running") -> 
     steps: dict[tuple[str, int], ProgressStep] = {}
     titles = {
         "agent.search": "定向补搜",
+        "agent.intent": "理解问题与回答要求",
         "agent.decision": "判断下一步",
         "agent.assessment": "检查要点覆盖",
         "agent.open": "打开相邻原文",
         "context": "选入回答证据",
         "generation": "生成回答",
+        "generation.result_review": "检查结果是否有原文支持",
         "citation_validation": "核对引文",
     }
     indices = {"agent.search": "search_index", "agent.decision": "decision_index", "agent.open": "open_index"}
@@ -466,6 +574,16 @@ def progress_steps(events: Sequence[TraceEvent], *, status: str = "running") -> 
             latest_decision = key
         if "hit_count" in event.payload:
             detail = f"{event.payload['hit_count']} 个片段"
+        if stage == "agent.open" and event.payload.get("heading_path"):
+            title = "回读章节"
+            detail = f"{event.payload['heading_path']} · 新增 {len(event.payload['new_chunk_ids'])} 段"
+        if stage == "agent.open" and event.payload.get("page") is not None:
+            title = "回读指定原文页"
+            detail = f"第 {event.payload['page']} 页" + (f" · {detail}" if detail else "")
+        if stage == "agent.open" and event.payload.get("table_number"):
+            title = f"回读表 {event.payload['table_number']} 原文"
+        if stage == "generation.result_review":
+            detail = f"保留 {event.payload['supported']}/{event.payload['proposed']} 条结果"
         if "included_count" in event.payload:
             detail = f"采用 {event.payload['included_count']} 段"
         if stage == "citation_validation":
@@ -490,7 +608,13 @@ def render_evidence(result: WebUIResult) -> str:
         return ""
     lines = ["| 证据块 | 来源 | 进入上下文 | 被引用 |", "| --- | --- | --- | --- |"]
     for entry in result.agent.evidence:
-        origin = f"检索 {entry.search_index}" if entry.search_index is not None else "相邻原文"
+        origin = {
+            "retrieval": f"检索 {entry.search_index}",
+            "opened_neighborhood": "相邻原文",
+            "opened_section": "章节回读",
+            "opened_page": "指定页回读",
+            "conversation_memory": "会话原文",
+        }[entry.origin]
         lines.append(
             f"| `{_md_cell(entry.chunk_id)}` | {origin} | "
             f"{'是' if entry.in_generation_context else '—'} | {'是' if entry.cited else '—'} |"
@@ -578,6 +702,8 @@ def _stage_summary(event: TraceEvent) -> str:
             f"status={payload.get('status')}，调用 LLM="
             f"{'是' if payload.get('llm_called') else '否'}，格式修复={repaired}"
         )
+    if name == "generation.result_review.completed":
+        return f"{payload['proposed']} 条候选，{payload['checked']} 条摘录有效，{payload['supported']} 条通过审查"
     if name == "citation_validation.completed":
         return (
             f"有效标签 {payload.get('valid_labels')}，无效 {payload.get('invalid_labels')}，"
@@ -699,9 +825,12 @@ def _branch_details(planned: TraceEvent | None, completed: TraceEvent | None) ->
                 "| --- | --- | --- | --- | --- |",
             ]
             for item in completed.payload.get("results", []):
+                # 词项候选显示实际 BM25 名次，Dense 名次由相应向量查询提供。
+                lexical_rank = item.get("lexical_rank")
+                candidate = f"BM25 {lexical_rank}" if lexical_rank is not None else item.get("candidate_rank")
                 lines.append(
                     f"| {item.get('rank')} | `{_md_cell(item.get('chunk_id'))}` | "
-                    f"{item.get('branch')} | {item.get('candidate_rank')} | "
+                    f"{item.get('branch')} | {candidate} | "
                     f"{_number(item.get('reranker_score'))} |"
                 )
     return lines
@@ -713,6 +842,7 @@ def _budget_parts(result: WebUIResult) -> list[str]:
         return []
     used = [
         ("llm_calls", agent.llm_calls),
+        ("decisions", sum(event.name == "agent.decision.started" for event in result.events)),
         ("rerank_pairs", agent.rerank_pairs),
         ("searches", agent.searches),
         ("opens", agent.opens),

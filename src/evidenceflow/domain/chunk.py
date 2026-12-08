@@ -1,5 +1,6 @@
-"""Domain Models for document Chunks and retrieval results."""
+"""文档片段、检索候选与重排结果的领域模型。"""
 
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -68,21 +69,34 @@ class RetrievedChunk(BaseModel):
     )
 
 
+@dataclass(frozen=True)
+class LexicalRetrievedChunk:
+    """只由词项检索召回的块及其 1-based 名次。"""
+
+    chunk: DocumentChunk
+    rank: int
+
+
 class RerankedRetrievedChunk(BaseModel):
-    """Keeps the Dense candidate evidence together with the final Learned Reranker ranking."""
+    """保留候选来源、最终排序及实际取得的 Cross-Encoder 分数。"""
 
     chunk: DocumentChunk = Field(description="重排候选对应的内部 DocumentChunk。")
-    rank: int = Field(ge=1, description="Reranker 输出的 1-based 最终名次。")
-    candidate_rank: int = Field(
+    rank: int = Field(ge=1, description="包含来源回退在内的 1-based 最终名次。")
+    candidate_rank: int | None = Field(
         ge=1,
-        description="候选进入 Reranker 前的 1-based Dense 候选名次。",
+        description="实际 Dense 检索范围内的 1-based 名次，仅词项召回的候选为 None。",
     )
-    similarity_score: float = Field(
+    similarity_score: float | None = Field(
         allow_inf_nan=False,
-        description="Original Dense 返回的 cosine 相似度；不得被 Reranker 分数覆盖。",
+        description="Dense 原始 cosine 相似度，仅词项召回的候选为 None。",
     )
-    reranker_score: float = Field(
+    lexical_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="仅词项召回的候选保留实际 BM25 名次。",
+    )
+    reranker_score: float | None = Field(
         allow_inf_nan=False,
-        description="Cross-Encoder relevance score；只用于最终重排。",
+        description="实际取得的 Cross-Encoder relevance score；因时限保留的未评分候选为 None。",
     )
 

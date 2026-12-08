@@ -50,7 +50,7 @@ def _as_normalized_float32(
 
 
 class ExactDenseIndex:
-    """Build an in-process exact Dense index from a Chroma snapshot and return stable candidates."""
+    """Build an in-process exact Dense index from a Milvus snapshot and return stable candidates."""
 
     def __init__(
         self,
@@ -115,12 +115,6 @@ class ExactDenseIndex:
         """Return the number of Chunks currently indexed."""
 
         return len(self._chunk_ids)
-
-    @property
-    def matrix_nbytes(self) -> int:
-        """Return the byte size of the in-memory matrix, used for architecture evaluation rather than ranking."""
-
-        return int(self._matrix.nbytes)
 
     def search(
         self,

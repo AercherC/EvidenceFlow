@@ -63,7 +63,7 @@ def charge_llm(state: AgentState, calls: int) -> AgentState:
 
 
 def generation_call_count(generator: object, context: BuiltContext) -> int:
-    """按本题生成诊断计入格式修复；没有诊断的生成器按常规单次调用估算。"""
+    """按真实诊断计入生成、格式修复及语义审查；无诊断时按常规单次调用估算。"""
     diagnostics = getattr(generator, "last_diagnostics", None)
     if isinstance(diagnostics, dict) and "usages" in diagnostics:
         return len(diagnostics["usages"])

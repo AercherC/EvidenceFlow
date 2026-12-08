@@ -98,7 +98,7 @@ class E2EMapping(ContractModel):
 
     schema_version: Literal["rag-e2e-mapping-v1"] = MAPPING_SCHEMA_VERSION
     dataset_fingerprint: str = Field(min_length=1, description="题集内容 fingerprint（§13.1(a)）。")
-    collection_name: str = Field(min_length=1, description="被映射的 Chroma collection。")
+    collection_name: str = Field(min_length=1, description="被映射的 Milvus collection。")
     index_signature: str = Field(min_length=1, description="lifecycle active 指针记录的 index_signature。")
     # Both fields are optional: older pilot artifacts lack them, and reading such files must
     # still pass model_validate.

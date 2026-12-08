@@ -101,7 +101,10 @@ def assemble_rag_answer(
         # status comes straight from the Generator, so downstream code can tell "answered" from
         # "abstained" without guessing from natural language.
         status=generated_answer.status,
+        clarification_required=generated_answer.clarification_required,
         answer=generated_answer.answer_text,
+        missing_parts=generated_answer.missing_parts,
+        unverified_parts=generated_answer.unverified_parts,
         sources=sources,
         retrieved_chunks=list(retrieved_chunks),
     )

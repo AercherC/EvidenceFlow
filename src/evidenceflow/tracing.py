@@ -150,13 +150,15 @@ class RunTraceRecorder:
         utc_now: Callable[[], datetime] = _utc_now,
         on_event: Callable[[TraceEvent], None] | None = None,
         tool_details: bool = False,
+        full_ranking: bool = False,
     ) -> None:
-        """注入计时函数及可选的展示回调；回调在事件入列后收到副本。"""
+        """注入计时及展示回调。评测可读取同次重排的完整排序，线上仍使用实际输出深度。"""
 
         self._clock = clock
         self._utc_now = utc_now
         self._on_event = on_event
         self.tool_details = tool_details
+        self.full_ranking = full_ranking
         self._started = False
         self._run_id = ""
         self._query_sha256 = ""

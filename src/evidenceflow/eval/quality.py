@@ -52,9 +52,10 @@ def answer_metrics(claims: list[ClaimJudgment], reference_claim_covered: list[bo
 
 
 def abstention_metrics(rows: list[tuple[Literal["answerable", "unanswerable"],
-                                       Literal["ANSWERED", "INSUFFICIENT_CONTEXT", "ERROR"]]]) -> dict:
-    """Errors are counted separately, and abstention must come from an explicit status."""
-    if any(a not in {"answerable", "unanswerable"} or s not in {"ANSWERED", "INSUFFICIENT_CONTEXT", "ERROR"} for a, s in rows):
+                                       Literal["ANSWERED", "INSUFFICIENT_CONTEXT", "CLARIFICATION_REQUIRED", "ERROR"]]]) -> dict:
+    """澄清单列并保留在有效样本分母中，既不算回答也不算拒答。"""
+    statuses = {"ANSWERED", "INSUFFICIENT_CONTEXT", "CLARIFICATION_REQUIRED", "ERROR"}
+    if any(a not in {"answerable", "unanswerable"} or s not in statuses for a, s in rows):
         raise ValueError("unknown answerability/status")
     valid = [(a, s) for a, s in rows if s != "ERROR"]
     def rate(a, s):
@@ -62,6 +63,7 @@ def abstention_metrics(rows: list[tuple[Literal["answerable", "unanswerable"],
         return sum(status == s for status in selected) / len(selected) if selected else None
     return {"question_count": len(rows), "evaluated_count": len(valid),
             "error_count": len(rows) - len(valid),
+            "clarification_count": sum(s == "CLARIFICATION_REQUIRED" for _, s in valid),
             "unanswerable_false_answer_rate": rate("unanswerable", "ANSWERED"),
             "answerable_false_abstention_rate": rate("answerable", "INSUFFICIENT_CONTEXT")}
 

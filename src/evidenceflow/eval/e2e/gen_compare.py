@@ -147,11 +147,14 @@ def status_summary(run: RunData, cases: Mapping[str, EvalCase]) -> dict:
         case_id for case_id, case in cases.items()
         if case_id in run.observations and case.expected_status == AnswerStatus.ANSWERED
         and run.observations[case_id].status == AnswerStatus.INSUFFICIENT_CONTEXT
+        and not run.observations[case_id].clarification_required
+        and not run.observations[case_id].unverified_parts
     )
     return {
         "expected_insufficient": refusals,
         "expected_insufficient_correct": sum(item["layer"] == "PASS" for item in refusals),
         "false_premise": false_premise,
+        "clarification_required": sorted(k for k, o in run.observations.items() if k in cases and o.clarification_required),
         "answerable_abstained": abstained,
         "answerable_abstained_by_slice": dict(sorted(Counter(slice_of(cases[c]) for c in abstained).items())),
     }
@@ -356,6 +359,8 @@ def render_markdown(report: dict, *, notes: str | None = None) -> str:
         status = runs[name]["status"]
         lines.append(f"- {name}: {len(status['answerable_abstained'])} {status['answerable_abstained_by_slice']} "
                      f"{', '.join(status['answerable_abstained'])}")
+        clarifications = status.get("clarification_required", [])
+        lines.append(f"  - Clarifications across all cases ({len(clarifications)}) {', '.join(clarifications)}")
     comparisons = report["comparisons"]
     lines += ["", "## Case-level flips", "", "| comparison | flipped cases | PASS gained | PASS lost | net PASS "
               "| group stage changes | groups newly reaching final | groups no longer reaching final |",

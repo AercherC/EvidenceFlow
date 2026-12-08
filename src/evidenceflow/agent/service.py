@@ -19,8 +19,7 @@ from evidenceflow.agent.nodes import (
     widen_node,
 )
 from evidenceflow.agent.coverage import Widener
-from evidenceflow.agent.state import AgentState, Budget, Support, Terminal, TerminationReason
-from evidenceflow.agent.verify import Verification
+from evidenceflow.agent.state import AgentState, Budget, Support, Terminal
 from evidenceflow.citation import CitationValidationError
 from evidenceflow.domain.answer import RAGAnswer
 from evidenceflow.domain.generation import AnswerStatus

@@ -1,4 +1,4 @@
-"""真实 Cross-Encoder 重排及 Dense 检索装配，默认 Exact Dense Top50 → Reranker → Top8。"""
+"""真实 Cross-Encoder 重排、候选名次融合及来源保留。"""
 
 from __future__ import annotations
 
@@ -6,16 +6,21 @@ import math
 import logging
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from evidenceflow.concurrency import PerThread
 from evidenceflow.domain.chunk import (
     DocumentChunk,
+    LexicalRetrievedChunk,
+    RetrievedChunk,
     RerankedRetrievedChunk,
 )
 from evidenceflow.model_device import resolve_model_device
+from evidenceflow.domain.question import has_cjk
 from evidenceflow.retrieval.retriever import DenseRetriever, InvalidQueryError
 from evidenceflow.tracing import TraceRecorder, resolve_recorder, safe_record
 
@@ -24,6 +29,46 @@ logger = logging.getLogger(__name__)
 
 # RRF 使用名次而非分数，避免直接混合 Dense 余弦值和 Cross-Encoder logits。
 RRF_RANK_CONSTANT = 60
+
+
+# 首批尚无实测耗时，仅在有足够余量时发起同步前向。
+_COLD_BATCH_SECONDS = 5.0
+
+
+@dataclass
+class _RerankDeadline:
+    """同次检索共享绝对截止时间及各评分器的已观测批耗时。"""
+
+    deadline: float
+    clock: Callable[[], float]
+    longest_batch_seconds: dict[int, float] = field(default_factory=dict)
+
+    def remaining(self) -> float:
+        """按调用方使用的单调钟计算重排剩余秒数。"""
+        return self.deadline - self.clock()
+
+
+_RERANK_DEADLINE: ContextVar[_RerankDeadline | None] = ContextVar("rerank_deadline", default=None)
+
+
+def has_rerank_deadline() -> bool:
+    """只有限时请求需要在多个分支之间轮转评分机会。"""
+    return _RERANK_DEADLINE.get() is not None
+
+
+@contextmanager
+def rerank_deadline(deadline: float, *, clock: Callable[[], float]) -> Iterator[None]:
+    """绑定本次检索的重排截止时间；各条款分支共用，普通检索维持全量评分。"""
+    token = _RERANK_DEADLINE.set(_RerankDeadline(deadline, clock))
+    try:
+        yield
+    finally:
+        _RERANK_DEADLINE.reset(token)
+
+
+def dense_rrf_score(dense_rank: int, reranker_rank: int, weight: float) -> float:
+    """按配置权重融合向量候选名次和交叉编码器名次。"""
+    return weight / (RRF_RANK_CONSTANT + dense_rank) + (1 - weight) / (RRF_RANK_CONSTANT + reranker_rank)
 
 
 class RerankerError(RuntimeError):
@@ -83,8 +128,24 @@ class LearnedReranker:
         top_k: int | None = None,
         passage_text: Callable[[DocumentChunk], str] | None = None,
     ) -> list[RerankedChunk]:
-        """重排原始候选。passage_text 仅定制模型输入，返回的块保留原文和溯源。"""
+        """重排已完成评分的候选；限时调用可只评分前缀，原文和溯源保持完整。"""
 
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0):
+            raise ValueError("top_k must be a positive integer")
+        self.reset_timing()
+        scores = [score for batch in self.score_batches(query, candidates, passage_text=passage_text) for score in batch]
+        return rank_scored_candidates(candidates[:len(scores)], scores, top_k=top_k)
+
+    def reset_timing(self) -> None:
+        """一次检索只重置一次统计；多分支共享评分器时累加实际完成的批次。"""
+        self.last_truncated_pair_count = 0
+        self.last_timing_seconds = {}
+
+    def score_batches(
+        self, query: str, candidates: Sequence[DocumentChunk], *,
+        passage_text: Callable[[DocumentChunk], str] | None = None,
+    ) -> Iterator[list[float]]:
+        """按输入顺序逐批产出原始分数；每次恢复迭代时使用当前剩余时限。"""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must not be blank")
         if len(candidates) > self.max_candidates:
@@ -92,21 +153,34 @@ class LearnedReranker:
         ids = [chunk.chunk_id for chunk in candidates]
         if len(ids) != len(set(ids)):
             raise ValueError("candidate chunk IDs must be unique")
-        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0):
-            raise ValueError("top_k must be a positive integer")
-
-        scores: list[float] = []
-        self.last_truncated_pair_count = 0
-        self.last_timing_seconds = {}
-        # Batching only bounds memory; all scores are collected and sorted together, so batch size
-        # never changes the result.
+        deadline = _RERANK_DEADLINE.get()
+        score_pairs_before = getattr(self.scorer, "score_pairs_before", None)
+        scorer_identity = id(self.scorer)
         for start in range(0, len(candidates), self.batch_size):
             batch = candidates[start : start + self.batch_size]
+            if deadline is not None:
+                # 所有分支消耗同一个时限。用本次检索最慢的已完成批次估算下一批。
+                estimated = deadline.longest_batch_seconds.get(scorer_identity, _COLD_BATCH_SECONDS)
+                if deadline.remaining() <= estimated:
+                    break
+                batch_started = deadline.clock()
             pairs = [
                 (query, passage_text(chunk) if passage_text else chunk.content)
                 for chunk in batch
             ]
-            batch_scores = self.scorer.score_pairs(pairs)
+            if deadline is not None and deadline.remaining() <= estimated:
+                break
+            if deadline is not None and callable(score_pairs_before):
+                batch_scores = score_pairs_before(pairs, deadline.remaining, estimated)
+                if batch_scores is None:
+                    break
+            else:
+                batch_scores = self.scorer.score_pairs(pairs)
+            if deadline is not None:
+                observed = deadline.clock() - batch_started
+                deadline.longest_batch_seconds[scorer_identity] = max(
+                    observed, deadline.longest_batch_seconds.get(scorer_identity, 0.0),
+                )
             # The real Transformers scorer exposes the per-batch truncation count; a test double
             # without that field counts as 0.
             self.last_truncated_pair_count += int(
@@ -118,9 +192,7 @@ class LearnedReranker:
                 raise ValueError("pair scorer returned an unexpected score count")
             if any(not math.isfinite(score) for score in batch_scores):
                 raise ValueError("pair scorer returned a non-finite score")
-            scores.extend(float(score) for score in batch_scores)
-
-        return rank_scored_candidates(candidates, scores, top_k=top_k)
+            yield [float(score) for score in batch_scores]
 
 
 def rank_scored_candidates(
@@ -152,6 +224,71 @@ def rank_scored_candidates(
             indexed[:effective_top_k], start=1
         )
     ]
+
+
+def rerank_candidates(
+    query: str, candidates: Sequence[RetrievedChunk | LexicalRetrievedChunk], reranker: LearnedReranker,
+    *, passage_text: Callable[[DocumentChunk], str] | None = None, dense_rrf_weight: float = 0.0,
+    final_top_k: int | None = None,
+    trace_recorder: TraceRecorder | None = None,
+) -> list[RerankedRetrievedChunk]:
+    """统一基础与题项路径的重排、名次融合及来源回传，不追加模型评分。
+
+    融合使用合并候选池的顺序，避免把不同文档内的第一名误当全库第一名；
+    candidate_rank 和 lexical_rank 仍保留各召回来源的真实名次。中文到英文的
+    PDF 回归出现退化，因此 CJK 查询保留重排器排序，不混入 Dense 名次。
+    final_top_k 是调用方已验证的实际输出预算：混合名次把模型首位挤出时仅在边界补回，
+    不置顶、不扩额；完整追踪排序与最终截取共用这一边界。未指定则只返回融合排序。
+    时间不足时先排已完成评分的前缀，未评分候选按原召回顺序接在其后。
+    """
+    try:
+        ranked = reranker.rerank(query, [hit.chunk for hit in candidates], passage_text=passage_text)
+    except Exception as exc:
+        raise RerankerError('learned reranker failed') from exc
+    return merge_candidate_ranks(query, candidates, ranked, dense_rrf_weight=dense_rrf_weight,
+                                 final_top_k=final_top_k, trace_recorder=trace_recorder)
+
+
+def merge_candidate_ranks(
+    query: str, candidates: Sequence[RetrievedChunk | LexicalRetrievedChunk], ranked: list[RerankedChunk],
+    *, dense_rrf_weight: float, final_top_k: int | None, trace_recorder: TraceRecorder | None,
+) -> list[RerankedRetrievedChunk]:
+    """在已评分前缀上融合名次，未评分候选按原序补位，并保留真实来源。"""
+    by_id = {hit.chunk.chunk_id: hit for hit in candidates}
+    if dense_rrf_weight and not has_cjk(query):
+        model_first = ranked[0] if ranked else None
+        positions = {hit.chunk.chunk_id: rank for rank, hit in enumerate(candidates, 1)}
+        ranked.sort(key=lambda hit: dense_rrf_score(
+            positions[hit.chunk.chunk_id], hit.rank, dense_rrf_weight), reverse=True)
+        # 保留已入选候选的顺序。权重为1表示显式纯Dense排序，不添加模型席位。
+        if model_first is not None and final_top_k is not None and dense_rrf_weight < 1:
+            position = ranked.index(model_first)
+            if position >= final_top_k:
+                ranked.insert(final_top_k - 1, ranked.pop(position))
+    results = []
+    for rank, hit in enumerate(ranked, 1):
+        source = by_id[hit.chunk.chunk_id]
+        dense = isinstance(source, RetrievedChunk)
+        results.append(RerankedRetrievedChunk(
+            chunk=hit.chunk, rank=rank, reranker_score=hit.relevance_score,
+            candidate_rank=source.rank if dense else None,
+            similarity_score=source.similarity_score if dense else None,
+            lexical_rank=None if dense else source.rank,
+        ))
+    if len(ranked) < len(candidates):
+        safe_record(
+            resolve_recorder(trace_recorder), "rerank.budget_limited",
+            input_count=len(candidates), scored_count=len(ranked),
+        )
+        for rank, source in enumerate(candidates[len(ranked):], start=len(ranked) + 1):
+            dense = isinstance(source, RetrievedChunk)
+            results.append(RerankedRetrievedChunk(
+                chunk=source.chunk.model_copy(deep=True), rank=rank, reranker_score=None,
+                candidate_rank=source.rank if dense else None,
+                similarity_score=source.similarity_score if dense else None,
+                lexical_rank=None if dense else source.rank,
+            ))
+    return results
 
 
 def _zero_scorer_timings() -> dict[str, float]:
@@ -189,8 +326,7 @@ class TransformersCrossEncoderScorer:
         if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length <= 0:
             raise ValueError("max_length must be a positive integer")
         if dtype != "float32":
-            # Phase 9 promotes only the validated CPU float32 path; lower precision belongs to a
-            # later performance phase.
+            # 已验收的评分使用 float32；改变设备分配不隐式改变模型精度。
             raise ValueError("dtype must be float32 in the promoted runtime")
         effective_device = resolve_model_device(device)
         import torch
@@ -223,10 +359,28 @@ class TransformersCrossEncoderScorer:
         serialized batch by batch."""
 
         with self._lock:
-            return self._score_pairs_locked(pairs)
+            scores = self._score_pairs_locked(pairs)
+        assert scores is not None
+        return scores
 
-    def _score_pairs_locked(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
-        """Run tokenization, the forward pass and post-processing while holding the lock."""
+    def score_pairs_before(
+        self, pairs: Sequence[tuple[str, str]], remaining: Callable[[], float], estimated: float,
+    ) -> list[float] | None:
+        """只用超出预计批耗时的余量等待共享模型；前向已经启动时同步等其完成。"""
+        wait_seconds = remaining() - estimated
+        if wait_seconds <= 0 or not self._lock.acquire(timeout=wait_seconds):
+            return None
+        try:
+            if remaining() <= estimated:
+                return None
+            return self._score_pairs_locked(pairs, can_forward=lambda: remaining() > estimated)
+        finally:
+            self._lock.release()
+
+    def _score_pairs_locked(
+        self, pairs: Sequence[tuple[str, str]], *, can_forward: Callable[[], bool] | None = None,
+    ) -> list[float] | None:
+        """在模型锁内完成编码和打分；耗尽余量时不再发起模型前向。"""
 
         if not pairs:
             self.last_truncated_pair_count = 0
@@ -255,6 +409,8 @@ class TransformersCrossEncoderScorer:
             return_tensors="pt",
         ).to(self.device)
         self.last_timing_seconds["model_tokenization"] = time.perf_counter() - tokenization_started
+        if can_forward is not None and not can_forward():
+            return None
         forward_started = time.perf_counter()
         # inference_mode only removes autograd metadata; the model, inputs and float32 logits stay
         # unchanged.
@@ -291,7 +447,7 @@ class DenseRerankerRetriever:
         ``trace_recorder`` is optional (default None): it only observes retrieval.dense.* and rerank.* events and does not
         affect candidates, ordering, scores, exceptions or logging (PROJECT_SPEC §12.5).
         `passage_text` 只影响交叉编码器的输入，检索结果仍携带原文和来源。
-        `dense_rrf_weight` 为零时沿用模型排序；非零时用 Dense 名次与模型名次加权融合。
+        `dense_rrf_weight` 为零时沿用模型排序；非零时仅对非 CJK 全库查询融合两路名次。
         """
 
         for value, name in (
@@ -344,6 +500,7 @@ class DenseRerankerRetriever:
         # installed by ``tracing.trace_scope`` for the current request is used. When it is None no
         # payload is built below, so the cost matches an untraced run.
         recorder = resolve_recorder(self.trace_recorder)
+        full_ranking = getattr(recorder, "full_ranking", False)
         safe_record(recorder, "retrieval.dense.started")
         candidates = (
             self.dense_retriever.retrieve(query, top_k=self.candidate_pool_k)
@@ -373,39 +530,15 @@ class DenseRerankerRetriever:
 
         safe_record(recorder, "rerank.started")
         started = time.perf_counter()
-        try:
-            reranked = self.reranker.rerank(
-                query,
-                [item.chunk for item in selected],
-                # 融合须在成绩截断前进行，仍对同一份候选仅打分一次。
-                top_k=None if self.dense_rrf_weight else effective_top_k,
-                passage_text=self.passage_text,
-            )
-        except Exception as exc:
-            # An unvalidated raw Dense ordering must not pass itself off as a successful Reranker
-            # output.
-            raise RerankerError("learned reranker failed") from exc
+        reranked = rerank_candidates(
+            query, selected, self.reranker, passage_text=self.passage_text,
+            dense_rrf_weight=self.dense_rrf_weight if document_id is None else 0.0,
+            final_top_k=effective_top_k,
+            trace_recorder=recorder,
+        )
         latency = time.perf_counter() - started
-        candidate_by_id = {item.chunk.chunk_id: item for item in selected}
-        if self.dense_rrf_weight:
-            weight = self.dense_rrf_weight
-            reranked.sort(
-                key=lambda item: (
-                    weight / (RRF_RANK_CONSTANT + candidate_by_id[item.chunk.chunk_id].rank)
-                    + (1 - weight) / (RRF_RANK_CONSTANT + item.rank)
-                ),
-                reverse=True,
-            )
-        results = [
-            RerankedRetrievedChunk(
-                chunk=item.chunk,
-                rank=rank,
-                candidate_rank=candidate_by_id[item.chunk.chunk_id].rank,
-                similarity_score=candidate_by_id[item.chunk.chunk_id].similarity_score,
-                reranker_score=item.relevance_score,
-            )
-            for rank, item in enumerate(reranked[:effective_top_k], start=1)
-        ]
+        results = reranked[:effective_top_k]
+        scored_count = sum(item.reranker_score is not None for item in reranked)
         logger.info(
             "retrieval completed",
             extra={
@@ -413,6 +546,7 @@ class DenseRerankerRetriever:
                 "candidate_count": len(candidates),
                 "reranker_enabled": True,
                 "reranker_input_count": len(selected),
+                "reranker_scored_count": scored_count,
                 "reranker_output_count": len(results),
                 "reranker_latency": latency,
                 "reranker_truncated_pair_count": self.reranker.last_truncated_pair_count,
@@ -436,5 +570,9 @@ class DenseRerankerRetriever:
                     }
                     for item in results
                 ],
+                **({"ranking": [
+                    {"chunk_id": item.chunk.chunk_id, "document_id": item.chunk.document_id}
+                    for item in reranked
+                ]} if full_ranking else {}),
             )
         return results

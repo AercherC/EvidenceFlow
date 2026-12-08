@@ -9,24 +9,40 @@ import os
 import tempfile
 import unicodedata
 from collections import defaultdict
-from pathlib import Path
-from typing import Any, Literal, Sequence
+from pathlib import Path, PureWindowsPath
+from typing import Annotated, Any, Literal, Sequence
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
 from evidenceflow.domain.document import Document
 
 # Version tokens must be maintained explicitly in code, so a parser/chunker behaviour change is
 # never silently treated as the same index.
-# v2 识别同块分行标题，并保留含行内图表引用的正文。
-CURRENT_PARSER_VERSION = "evidenceflow.p0-structure.v2"
+# v6 为已绑定的表体保留临时词坐标。
+# v7 按空间区域统一关联上下置表题及多行侧边组名。
+# v8 题注按结构识别，数值单元格支持文字较多的表格区域。
+# v9 识别只有表号与 continued 的续页题注。
+# v10 表尾不合列布局的纯文字标签保留在表体之外。
+# v12 识别以横线分组的表体及续页表格的列结构。
+# v13 识别字母附录并结束参考文献范围；明确引用的同页附录浮表进入所属章节。
+CURRENT_PARSER_VERSION = "evidenceflow.p0-structure.v13"
 CURRENT_CLEANER_VERSION = "evidenceflow.cleaner.v1"
+# v4 不跨独立图表合并正文，块边界和后续编号随重建更新。
 # v3 按原文来源元素的位置编号，邻段查找随索引重建更新。
 # v2: standalone elements (table / table_caption / figure_caption / equation) now record the
 # section they sit in. v1 dropped that attribution for 499 of 817 chunks, so any index built
 # before v2 must be rebuilt rather than reused: the chunk text is unchanged, but the metadata
 # contract is not.
-CURRENT_CHUNKER_VERSION = "evidenceflow.hybrid-chunker.v3"
+# v5 紧邻且绑定的数值块和下置表题同组，表格仍与前后正文分开。
+# v6 上置表题及连续绑定的表头、数据行也按预算同组。
+# v7 下置表题的多块表体也按同一归属合并。
+# v8 可核对的表格按完整行装包，重复表号与列名。
+# v9 同表元素按区域身份同组，不受另一栏正文在 PDF 流中的插入影响。
+# v10 保留分组列路径、多列行身份及整表简称歧义。
+# v11 显式续表共享身份和整表歧义，引用来源仍逐页保留。
+# v12 将改进后的横线表及续列重排结果纳入整行装包。
+# v13 浮表移入所属附录节后，仍按表的原位置分隔正文。
+CURRENT_CHUNKER_VERSION = "evidenceflow.hybrid-chunker.v13"
 CURRENT_EMBEDDING_VERSION = "evidenceflow.bge-m3-dense-l2-normalized.v1"
 
 ManifestIndexStatus = Literal["ACTIVE", "STAGING", "PREVIOUS", "FAILED"]
@@ -118,6 +134,9 @@ class SourceRecord(BaseModel):
     relative_path: str = Field(min_length=1, description="相对 ingestion root 的 NFC/POSIX 路径。")
     content_hash: str = Field(min_length=1, description="原始文件 bytes 的 SHA-256。")
     size_bytes: int | None = Field(default=None, ge=0, description="文件字节数，仅用于审计。")
+    title: str | None = Field(default=None, description="来源提供的文档标题，供当前版本选文。")
+    aliases: tuple[str, ...] = Field(default=(), description="来源提供的可核验别名，供当前版本选文。")
+    abstract: str | None = Field(default=None, description="来源摘要，供未明确选文时补充候选。")
 
     @model_validator(mode="after")
     def normalize_path(self) -> "SourceRecord":
@@ -127,6 +146,49 @@ class SourceRecord(BaseModel):
         # at the model boundary.
         self.relative_path = _normalize_relative_path(self.relative_path)
         return self
+
+
+_CatalogName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_SOURCE_CATALOG_FILE = ".evidenceflow-sources.json"
+
+
+class _SourceCatalogEntry(BaseModel):
+    """人工核验的文档名称与摘要，相对路径沿用入库时的来源身份。"""
+
+    model_config = ConfigDict(extra="forbid")
+    relative_path: str
+    title: _CatalogName | None = None
+    aliases: tuple[_CatalogName, ...] | None = None
+    abstract: _CatalogName | None = None
+
+
+_SOURCE_CATALOG = TypeAdapter(list[_SourceCatalogEntry])
+
+
+def apply_source_catalog(sources: list[SourceRecord], source_root: Path) -> list[SourceRecord]:
+    """按语料相对路径登记名称与摘要。缺省字段沿用原值，空别名列表可清除旧别名。"""
+
+    path = source_root / _SOURCE_CATALOG_FILE
+    try:
+        entries = _SOURCE_CATALOG.validate_json(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return sources
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取 {path.name}，请检查 JSON、相对路径、标题、别名和摘要格式") from exc
+
+    updates: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if PureWindowsPath(entry.relative_path).drive:
+            raise ValueError(f"{path.name} 的 relative_path 必须相对于语料根目录")
+        relative_path = _normalize_relative_path(entry.relative_path)
+        if relative_path in updates:
+            raise ValueError(f"{path.name} 含重复的来源路径 {relative_path!r}")
+        updates[relative_path] = entry.model_dump(exclude={"relative_path"}, exclude_none=True)
+    # 一份目录可预先登记待入库文档。候选只采用本次快照中已有来源的名称。
+    return [
+        source.model_copy(update=updates[source.relative_path]) if source.relative_path in updates else source
+        for source in sources
+    ]
 
 
 class PipelineIdentity(BaseModel):
@@ -158,7 +220,7 @@ class IndexIdentity(BaseModel):
     """Describes the status and size of one concrete indexed representation inside the Manifest."""
 
     index_signature: str = Field(min_length=1, description="由 corpus 与 indexing pipeline 生成的身份。")
-    collection_name: str = Field(min_length=1, description="该 manifest 绑定的 Chroma Collection。")
+    collection_name: str = Field(min_length=1, description="该 manifest 绑定的 Milvus Collection。")
     document_count: int = Field(ge=0, description="Collection 中逻辑文档数量。")
     chunk_count: int = Field(ge=0, description="Collection 中 Chunk 数量。")
     status: ManifestIndexStatus = Field(description="ACTIVE/STAGING/PREVIOUS/FAILED 生命周期状态。")
@@ -231,7 +293,7 @@ class KnowledgeBaseManifest(BaseModel):
 
 
 def _source_signature_records(sources: Sequence[SourceRecord]) -> list[dict[str, str]]:
-    """Extract the fields allowed into the corpus signature, excluding the audit field size_bytes."""
+    """语料签名由路径和原始文件版本决定，检索用的目录名称与摘要不参与签名。"""
 
     # File size is not part of content identity; for the same bytes, size is already fully
     # determined by content_hash.
@@ -334,6 +396,9 @@ def manifest_sources_from_documents(documents: Sequence[Document]) -> list[Sourc
             relative_path=document.source_path,
             content_hash=document.content_hash,
             size_bytes=document.metadata.get("file_size"),
+            title=document.metadata.get("title"),
+            aliases=document.metadata.get("aliases", ()),
+            abstract=document.metadata.get("abstract"),
         )
         for document in documents
     ]

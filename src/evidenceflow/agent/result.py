@@ -6,7 +6,8 @@ from evidenceflow.domain.answer import RAGAnswer
 from evidenceflow.agent.verify import Verification
 
 TerminationReason = Literal[
-    "answered", "insufficient_context", "insufficient_evidence", "budget_exhausted", "fallback",
+    "answered", "insufficient_context", "insufficient_evidence", "clarification_required", "budget_exhausted", "fallback",
+    "verification_incomplete", "tool_stalled",
 ]
 Support = Literal["full", "partial", "none", "unassessed"]
 

@@ -1,25 +1,8 @@
-"""Persistent Vector Store interface decoupled from the underlying vector database."""
-
+"""Milvus 正式存储的公共接口。"""
 from evidenceflow.storage.base import VectorStore
-from evidenceflow.storage.chroma import (
-    ChromaVectorStore,
-    read_collection_metadata,
-    serialize_chroma_record_metadata,
-    serialize_chunk_metadata,
-    VectorStoreConfigurationError,
-    VectorStoreError,
-    VectorStoreQueryError,
-    VectorStoreWriteError,
+from evidenceflow.storage.milvus import (
+    MilvusVectorStore, read_collection_metadata, VectorStoreConfigurationError,
+    VectorStoreError, VectorStoreQueryError, VectorStoreWriteError,
 )
-
-__all__ = [
-    "ChromaVectorStore",
-    "read_collection_metadata",
-    "serialize_chroma_record_metadata",
-    "serialize_chunk_metadata",
-    "VectorStore",
-    "VectorStoreConfigurationError",
-    "VectorStoreError",
-    "VectorStoreQueryError",
-    "VectorStoreWriteError",
-]
+__all__ = ["VectorStore", "MilvusVectorStore", "read_collection_metadata",
+           "VectorStoreConfigurationError", "VectorStoreError", "VectorStoreQueryError", "VectorStoreWriteError"]

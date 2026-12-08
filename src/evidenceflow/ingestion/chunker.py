@@ -7,11 +7,14 @@ unchanged and remains the rollback route for ``chunk_strategy="fixed"``.
 """
 
 from copy import deepcopy
+import re
 from typing import Any, Sequence
 
 from evidenceflow.domain.chunk import DocumentChunk
 from evidenceflow.domain.document import Document
 from evidenceflow.domain.ids import build_chunk_id
+from evidenceflow.domain.table import row_key, row_keys
+from evidenceflow.ingestion.tables import table_rows
 from evidenceflow.ingestion.tokenizer import TokenizerProtocol
 
 SEGMENT_BOUNDARY = "\n\n"
@@ -188,8 +191,7 @@ def chunk_document(
 
 
 # --------------------------------------------------------------------------------------
-# Hybrid chunking (Phase 13F, §9.3): element-level packing, semantics ported from 13E PH1
-# (hybrid_section_o0).
+# 结构化切块：沿用 token 装包规则，按连续阅读流分组，独立图表形成硬边界。
 # --------------------------------------------------------------------------------------
 
 
@@ -327,11 +329,112 @@ def _hybrid_page_range(elements: Sequence[dict[str, Any]]) -> tuple[int | None, 
     return (min(pages), max(pages)) if pages else (None, None)
 
 
+def _table_id(element: dict[str, Any]) -> str | None:
+    """以表题为唯一归属，表体在表题上方或下方均适用。"""
+    kind = element.get("element_type")
+    if kind == "table_caption":
+        return element["element_id"]
+    return element.get("parent_id") if kind == "table" else None
+
+
 def _hybrid_section_key(element: dict[str, Any]) -> tuple[str, ...]:
     """Section grouping key (the section_path list becomes a tuple; missing becomes an empty tuple)."""
 
     path = element.get("section_path")
     return tuple(path) if isinstance(path, list) else ()
+
+
+def _table_windows(group, tokenizer, budget):
+    """一块一份表号和列名，按整行装包。表注过长时单独保留，不挤掉表体。"""
+    caption = next((u for u in group if u[2]["element_type"] == "table_caption"), None)
+    if caption is None or len(group) < 2:
+        return []
+    title = re.match(r"(?:table|tab\.|表)\s*(\d+)\b", caption[0].strip(), re.I)
+    # 带横线的复杂表已在解析阶段按区域坐标还原；普通表仍走原有块级恢复。
+    rows = caption[2].get("table_rows") or table_rows([u[2] for u in group if u is not caption])
+    if not title or not rows:
+        return []
+    header, *body = rows
+    prefix = f"Table {title[1]}:\n" + "\t".join(header)
+    names = set()
+    aliases: dict[str, int] = {}
+    for row in body:
+        if row[0] and len(row) > 1:
+            for key in row_keys(row[0], header[0]):
+                aliases[key] = aliases.get(key, 0) + 1
+    ambiguous = sorted(key for key, count in aliases.items() if count > 1)
+    parts = []
+    current = prefix
+    for row in body:
+        if row[0] and len(row) > 1:
+            key = row_key(row[0])
+            if key in names:
+                return []  # 完整行身份重复仍不可查；可选简称重复不废弃整张表。
+            names.add(key)
+        line = "\n" + "\t".join(row)
+        if _count_tokens(tokenizer, current + line) > budget:
+            if _count_tokens(tokenizer, prefix + line) > budget:
+                return []
+            parts.append(current)
+            current = prefix
+        current += line
+    if not names:
+        return []
+    parts.append(current)
+    extra = []
+    annotated = parts[-1] + "\n\n" + caption[0]
+    if _count_tokens(tokenizer, annotated) <= budget:
+        parts[-1] = annotated
+    else:
+        extra = _pack_element_windows([caption], tokenizer, budget, 0)
+    owners = [u[2] for u in group]
+    return [dict(text=text, elements=owners, element_ids=[e["element_id"] for e in owners],
+                 table_id=caption[2]["element_id"], table_ambiguous_rows=ambiguous) for text in parts] + extra
+
+
+def _link_continued_tables(table_groups, windows):
+    """显式续表仅在相邻页、同号且列结构一致时共享身份；窗口仍保留本页来源。"""
+    by_id = {}
+    for window in windows:
+        if identity := window.get("table_id"):
+            by_id.setdefault(identity, []).append(window)
+    previous = {}
+    linked = {}
+    for identity, group in table_groups.items():
+        caption = next((u[2] for u in group if u[2]["element_type"] == "table_caption"), None)
+        if caption is None:
+            continue
+        match = re.match(r"(?:table|tab\.)\s*(\d+)\b", caption["text"].strip(), re.I)
+        if not match:
+            continue
+        number, page = match[1], caption.get("page")
+        local = by_id.get(identity, [])
+        header = local[0]["text"].splitlines()[1] if local else None
+        # 只把独立的 continued 标签视为续表，题注里的普通叙述不触发跨页关联。
+        continued = re.search(r"\(\s*continued\s*\)\s*\.?\s*$", caption["text"], re.I)
+        prior = previous.get(number)
+        if continued and header and prior and page is not None and prior[0] == page - 1 and prior[1] == header:
+            canonical = prior[2]
+            for window in local:
+                window["table_id"] = canonical
+            linked.setdefault(canonical, list(by_id[canonical])).extend(local)
+        else:
+            canonical = identity
+        previous[number] = (page, header, canonical)
+    for parts in linked.values():
+        # 跨页简称歧义随每个窗口传播，即使检索只命中续页也不能擅选版本。
+        aliases = {}
+        for window in parts:
+            lines = window["text"].partition("\n\n")[0].splitlines()
+            first_column = lines[1].split("\t")[0]
+            for line in lines[2:]:
+                row = line.split("\t")
+                if len(row) > 1 and row[0]:
+                    for key in row_keys(row[0], first_column):
+                        aliases[key] = aliases.get(key, 0) + 1
+        ambiguous = sorted(key for key, count in aliases.items() if count > 1)
+        for window in parts:
+            window["table_ambiguous_rows"] = ambiguous
 
 
 def chunk_document_structured(
@@ -342,7 +445,8 @@ def chunk_document_structured(
 ) -> list[DocumentChunk]:
     """按章节和 token 预算切分结构化原文，并保留检索邻段所需的阅读位置。
 
-    - 表、图注、表注和公式独立成块；最终各块按首个来源元素的阅读位置排列，供邻段补证使用。
+    - 图表及公式隔开前后正文。移位浮表通过 source_break_before 保留原正文断点。
+    - 同一表题绑定的表头和数值块按区域归属、预算同组。
     - body text is grouped by consecutive identical section_path, group boundaries force a break,
       and each group is greedily packed in order;
     - window overlap is frozen at 0 (``HYBRID_OVERLAP_TOKENS``), and groups are naturally separated
@@ -360,10 +464,11 @@ def chunk_document_structured(
         raise ChunkingError("Document contains no structured elements to chunk")
 
     overlap = HYBRID_OVERLAP_TOKENS
-    # First split the element stream into standalone and body units (keeping element reading
-    # order).
-    standalone_units: list[tuple[str, list[str], dict[str, Any]]] = []
-    body_units: list[tuple[str, list[str], dict[str, Any]]] = []
+    # 单次遍历原文流：只合并相邻且章节一致的正文，不跨过图表拼接两侧段落。
+    groups: list[list[tuple[str, list[str], dict[str, Any]]]] = []
+    table_groups: dict[str, list[tuple[str, list[str], dict[str, Any]]]] = {}
+    body_group: list[tuple[str, list[str], dict[str, Any]]] | None = None
+    previous_key: tuple[str, ...] | None = None
     for element in elements:
         text = str(element.get("text", ""))
         element_id = element.get("element_id")
@@ -374,47 +479,45 @@ def chunk_document_structured(
             if element_id is None:
                 raise ChunkingError("Structured element is missing element_id")
             continue
+        if element.get("source_break_before"):
+            # 只结束现有正文组，仍由实际原文开启新组，不为断点产出空块。
+            body_group = None
+            previous_key = None
         unit = (text, [str(element_id)], element)
         if element.get("element_type") in HYBRID_STANDALONE_TYPES:
-            standalone_units.append(unit)
+            table_id = _table_id(element)
+            if table_id:
+                # 区域归属已经由解析器确定；PDF 流中夹着另一栏正文也不拆散同一张表。
+                if table_id not in table_groups:
+                    table_groups[table_id] = []
+                    groups.append(table_groups[table_id])
+                table_groups[table_id].append(unit)
+            else:
+                groups.append([unit])
+            body_group = None
+            previous_key = None
         else:
-            body_units.append(unit)
+            key = _hybrid_section_key(element)
+            if body_group is None or key != previous_key:
+                body_group = []
+                groups.append(body_group)
+            body_group.append(unit)
+            previous_key = key
 
     raw_windows: list[dict[str, Any]] = []
-    # Standalone elements are packed one by one (an oversized one is split into several windows at
-    # word level). Each one still carries its own section attribution: a table, caption or equation
-    # sits inside a section, and losing that link makes the Chunk tell the reader nothing about
-    # where it came from. ``_hybrid_section_key`` reads the element's own ``section_path``, which
-    # the structure parser resolves for every element regardless of type.
-    for unit in standalone_units:
-        section_path = _hybrid_section_key(unit[2])
-        heading_path = " > ".join(section_path) if section_path else None
-        for window in _pack_element_windows([unit], tokenizer, chunk_size, overlap):
-            window["heading_path"] = heading_path
-            raw_windows.append(window)
-    # Body text is grouped by consecutive section_path with forced breaks at group boundaries, and
-    # each group is greedily packed.
-    body_groups: list[list[tuple[str, list[str], dict[str, Any]]]] = []
-    previous_key: tuple[str, ...] | None = None
-    for unit in body_units:
-        key = _hybrid_section_key(unit[2])
-        if previous_key is None or key != previous_key:
-            body_groups.append([])
-            previous_key = key
-        body_groups[-1].append(unit)
-    for group in body_groups:
+    # 无法可靠对齐或一行已超预算时保留原文，不标为可查分的结构化表。
+    for group in groups:
         section_path = _hybrid_section_key(group[0][2])
         heading_path = " > ".join(section_path) if section_path else None
-        for window in _pack_element_windows(group, tokenizer, chunk_size, overlap):
+        windows = _table_windows(group, tokenizer, chunk_size) if _table_id(group[0][2]) else []
+        for window in windows or _pack_element_windows(group, tokenizer, chunk_size, overlap):
             window["heading_path"] = heading_path
             raw_windows.append(window)
 
     if not raw_windows:
         raise ChunkingError("Document produced no hybrid chunks")
 
-    # 正文与独立元素分别装包，写入索引前按原文位置归并；同一元素的拆分窗口保持先后顺序。
-    element_order = {element["element_id"]: position for position, element in enumerate(elements)}
-    raw_windows.sort(key=lambda window: element_order[window["element_ids"][0]])
+    _link_continued_tables(table_groups, raw_windows)
 
     # Build the DocumentChunks uniformly: chunk_index is contiguous from 0; the page range is the
     # owner elements' real min/max.
@@ -424,6 +527,9 @@ def chunk_document_structured(
         metadata = deepcopy(document.metadata)
         metadata["chunk_strategy"] = "hybrid"
         metadata["element_ids"] = list(window["element_ids"])
+        if "table_id" in window:
+            metadata["table_id"] = window["table_id"]
+            metadata["table_ambiguous_rows"] = window.get("table_ambiguous_rows", [])
         if window.get("heading_path") is not None:
             metadata["heading_path"] = window["heading_path"]
         chunks.append(

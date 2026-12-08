@@ -5,7 +5,7 @@ Design constraints:
 - relevance is binary (relevance=1); graded 0/1/2/3 relevance is never invented.
 - every function is pure and depends on deterministic inputs (fixed qrels and run), which keeps the
   formulas unit-testable.
-- this module calls no retriever, Reranker, Embedding or Chroma; it only computes metrics.
+- this module calls no retriever, Reranker, Embedding or Milvus; it only computes metrics.
 
 Naming clarification (corresponding to Phase 11A Step 9):
 - in this project's early v1 `metrics.calculate_question_metrics`, `recall_at_k` was really

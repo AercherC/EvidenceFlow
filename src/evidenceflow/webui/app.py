@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Event
@@ -13,6 +14,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
+from evidenceflow.agent.adaptive import GENERATION_CALL_RESERVE
+from evidenceflow.concurrency import AskExecutor, AskRejected
 from evidenceflow.config import Settings
 from evidenceflow.domain.answer import SourceReference
 from evidenceflow.domain.chunk import DocumentChunk
@@ -21,7 +24,7 @@ from evidenceflow.knowledge.staging import StagingBuildRefused
 from evidenceflow.retrieval.evidence_navigation import UnknownChunkError
 from evidenceflow.webui.imports import ImportProblem, PDFImports, PDF_LIMIT
 from evidenceflow.webui.memory import ConversationMemory
-from evidenceflow.webui.preferences import AgentPreferences
+from evidenceflow.webui.preferences import AgentPreferences, ModelPreferences, model_catalog
 from evidenceflow.webui.service import (
     RuntimeServices,
     RuntimeSnapshot,
@@ -50,6 +53,7 @@ class _Question(BaseModel):
     turn_id: UUID | None = None
     settings: AgentPreferences | None = None
     force_search: bool = False
+    model_options: ModelPreferences | None = None
 
 
 class _Citation(BaseModel):
@@ -62,10 +66,15 @@ class _Citation(BaseModel):
 
 @dataclass
 class _Run:
-    """记录当前运行的停止信号，由其工作线程退出后释放 WebUI 名额。"""
+    """任务和事件流各有生命周期，退出页面不会发送取消信号。"""
 
+    thread_id: UUID | None
     id: str = field(default_factory=lambda: uuid4().hex)
     stop: Event = field(default_factory=Event)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    events: list[TraceEvent] = field(default_factory=list)
+    preview: str = ""
+    result: WebUIResult | None = None
 
 
 def _passage(chunk: DocumentChunk) -> dict[str, Any]:
@@ -97,6 +106,9 @@ def _answer_payload(result: WebUIResult) -> dict[str, Any]:
     trace = render_trace(result) if result.events else ""
     return {
         "status": status,
+        "clarification_required": answer.clarification_required if answer is not None else False,
+        "missing_parts": answer.missing_parts if answer is not None else None,
+        **({"unverified_parts": answer.unverified_parts} if answer is not None and answer.unverified_parts else {}),
         "answer": answer.answer if answer is not None else "",
         "sources": [source.model_dump(mode="json") for source in answer.sources] if answer is not None else [],
         "snapshot": result.snapshot,
@@ -107,6 +119,8 @@ def _answer_payload(result: WebUIResult) -> dict[str, Any]:
         "trace": f"### 证据去向\n\n{evidence}\n\n{trace}" if evidence else trace,
         "searches": sum(event.name == "agent.search.completed" for event in result.events),
         "elapsed_ms": result.elapsed_ms,
+        "termination_reason": result.agent.termination_reason if result.agent else None,
+        **({"model_options": result.model_selection} if result.model_selection else {}),
     }
 
 
@@ -115,6 +129,7 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
 
     try:
         import python_multipart  # noqa: F401 - 提前检查 FastAPI 文件表单依赖
+        from anyio import CancelScope
         from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, UploadFile
         from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
         from fastapi.staticfiles import StaticFiles
@@ -122,12 +137,33 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
     except ImportError as exc:  # pragma: no cover - 取决于是否安装可选依赖
         raise WebUIDependencyError(_MISSING) from exc
 
-    app = FastAPI(title="EvidenceFlow", openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # API 与工作台必须共享准入，否则同时运行两个入口会绕过全局上限。
+        shared_slots = None
+        if services.settings.api_redis_url is not None:
+            from evidenceflow.runtime import build_api_shared_slots
+            shared_slots = build_api_shared_slots(services.settings)
+        pool = AskExecutor(services.settings, shared_slots=shared_slots)
+        app.state.ask_pool = pool
+        try:
+            yield
+        finally:
+            await pool.close()
+            memory.close()
+
+    app = FastAPI(title="EvidenceFlow", openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(_LOOPBACK))
     app.mount("/assets", StaticFiles(directory=_STATIC), name="workspace-assets")
-    active_run: _Run | None = None
+    runs: dict[str, _Run] = {}
+    # 给刚断线的页面保留少量终态；成功会话仍沿用已有的 SQLite 检查点。
+    finished: dict[str, _Run] = {}
     pdf_imports = imports if imports is not None else PDFImports(services.settings)
     memory = ConversationMemory(services.settings.index_state_path.resolve().with_suffix(".webui") / "conversations.sqlite3")
+
+    def conversation_busy(thread_id: UUID) -> bool:
+        """同一会话只保留一轮排队或执行中的请求，保证检查点按顺序读写。"""
+        return any(run.thread_id == thread_id for run in runs.values())
 
     def active_snapshot(token: str | None = None) -> RuntimeSnapshot:
         """同一请求固定读取一个已发布版本，并拒绝误读旧引文。"""
@@ -150,9 +186,27 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
     async def import_problem(request: Request, exc: ImportProblem) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
+    @app.exception_handler(AskRejected)
+    async def ask_rejected(request: Request, exc: AskRejected) -> JSONResponse:
+        return JSONResponse({"detail": exc.reason}, status_code=503)
+
     @app.exception_handler(StagingBuildRefused)
     async def staging_refusal(request: Request, exc: StagingBuildRefused) -> JSONResponse:
         return JSONResponse({"detail": "索引正在更新或候选已变更，请刷新文档库。"}, status_code=409)
+
+    @app.get("/healthz")
+    async def health() -> dict[str, str]:
+        """仅确认工作台进程存活，协调故障时仍可供运维判断。"""
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    async def ready(request: Request) -> dict[str, str]:
+        """验证当前快照和共享准入能力，槽位已满不影响就绪状态。"""
+        # 首次就绪可能加载模型，移出事件循环以免阻塞租约续期。
+        await asyncio.to_thread(active_snapshot)
+        if not await request.app.state.ask_pool.coordination_ready():
+            raise HTTPException(status_code=503, detail="coordination_unavailable")
+        return {"status": "ready"}
 
     @app.get("/")
     async def workspace() -> Any:
@@ -185,7 +239,8 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
         return {
             "defaults": services.budget_limits(),
             "bounds": {
-                "searches": [1, 3], "opens": [0, 20], "deadline_seconds": [0.1, 600],
+                "searches": [1, None], "opens": [0, None], "deadline_seconds": [0, None],
+                "llm_calls": [GENERATION_CALL_RESERVE + 1, None],
             },
         }
 
@@ -194,11 +249,16 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
         """提前校验会话设置。浏览器保存覆盖项，本轮请求仍会再校验一次。"""
         return body.effective(services.settings)
 
+    @app.get("/api/agent/models")
+    def agent_models() -> dict[str, Any]:
+        """返回输入框可选模型及它们支持的思考档位。"""
+        return model_catalog(services.settings)
+
     @app.delete("/api/conversations/{thread_id}", status_code=204, response_model=None,
                 dependencies=[Depends(workspace_write)])
     async def delete_conversation(thread_id: UUID) -> Any:
-        """清理会话证据时避免与同一工作台的在途写入冲突。"""
-        if active_run is not None:
+        """清理会话证据时避免与该会话的排队或在途写入冲突。"""
+        if conversation_busy(thread_id):
             raise HTTPException(status_code=409, detail="请在当前问答完成后删除对话。")
         memory.delete(str(thread_id))
         return Response(status_code=204)
@@ -256,26 +316,42 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
         }
 
     @app.post("/api/ask")
-    async def ask(body: _Question) -> Any:
-        """在一个工作线程执行整轮问答，以 SSE 实时发送公开步骤与终态。"""
+    async def ask(body: _Question, request: Request) -> Any:
+        """通过每进程有界队列取得执行槽，再开启本轮 SSE。"""
 
-        nonlocal active_run
-        if active_run is not None:
-            raise HTTPException(status_code=503, detail="已有一轮问答在运行，请等待结束后重试。")
+        if body.thread_id is not None and conversation_busy(body.thread_id):
+            raise HTTPException(status_code=409, detail="此对话已有问答在排队或运行，请等待结束后重试。")
+        try:
+            model_options = body.model_options.resolve(services.settings) if body.model_options else None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
         loop = asyncio.get_running_loop()
-        messages: asyncio.Queue[TraceEvent | WebUIResult] = asyncio.Queue()
-        run = _Run()
+        run = _Run(body.thread_id)
+
+        def append_event(event: TraceEvent) -> None:
+            run.events.append(event)
+            run.changed.set()
 
         def on_event(event: TraceEvent) -> None:
-            loop.call_soon_threadsafe(messages.put_nowait, event)
+            loop.call_soon_threadsafe(append_event, event)
+
+        def update_preview(text: str) -> None:
+            if run.result is None and not run.stop.is_set():
+                run.preview = text
+                run.changed.set()
+
+        def on_preview(text: str) -> None:
+            loop.call_soon_threadsafe(update_preview, text)
 
         def work() -> WebUIResult:
             def execute(recent) -> WebUIResult:
                 """在同一个 SSE 运行内执行问答及可选的会话恢复。"""
                 return ask_question(
-                    services, body.query, on_event=on_event, cancelled=run.stop.is_set, document_id=body.document_id,
+                    services, body.query, on_event=on_event, on_preview=on_preview,
+                    cancelled=run.stop.is_set, document_id=body.document_id,
                     recent=recent, preferences=body.settings, force_search=body.force_search,
+                    model_options=model_options,
                 )
 
             if body.thread_id is None:
@@ -283,34 +359,55 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
             return memory.run(str(body.thread_id), str(body.turn_id or run.id), execute)
 
         def finish(task: asyncio.Future[WebUIResult]) -> None:
-            nonlocal active_run
-            active_run = None
+            del runs[run.id]
             try:
                 result = task.result()
             except Exception as exc:
                 result = WebUIResult(question=body.query, trace_status="failed", error=describe_error(exc))
-            messages.put_nowait(result)
+            run.result = result
+            run.preview = ""
+            finished[run.id] = run
+            if len(finished) > 16:
+                finished.pop(next(iter(finished)))
+            run.changed.set()
 
-        pending = loop.run_in_executor(None, work)
-        active_run = run
+        async def watch_disconnect(waiting: CancelScope) -> None:
+            """SSE 开始前由排队请求监听断开，释放等待名额。"""
+            if (await request.receive())["type"] == "http.disconnect":
+                waiting.cancel()
+
+        # 排队期间也独占当前会话，拒绝或取消排队时归还会话。
+        pending = None
+        runs[run.id] = run
+        try:
+            with CancelScope() as waiting:
+                disconnect = asyncio.create_task(watch_disconnect(waiting))
+                try:
+                    pending = await request.app.state.ask_pool.submit(work)
+                finally:
+                    # 已准入的任务独立运行，排队阶段的 HTTP 取消在这里结束。
+                    disconnect.cancel()
+        finally:
+            if pending is None:
+                del runs[run.id]
+        if pending is None:
+            return Response(status_code=204)
         pending.add_done_callback(finish)
+        return stream_run(run)
 
+    def stream_run(run: _Run) -> Any:
+        """逐步发送快照，允许断线后按同一运行标识重新订阅。"""
         async def frames() -> AsyncIterator[str]:
-            events: list[TraceEvent] = []
             last_steps = []
             last_actions = []
-            try:
-                yield _sse("start", {"run_id": run.id})
-                while True:
-                    try:
-                        item = await asyncio.wait_for(messages.get(), timeout=10)
-                    except TimeoutError:
-                        yield ": pulse\n\n"
-                        continue
-                    if isinstance(item, WebUIResult):
-                        yield _sse("result", _answer_payload(item))
-                        return
-                    events.append(item)
+            last_preview = ""
+            cursor = 0
+            yield _sse("start", {"run_id": run.id})
+            while True:
+                run.changed.clear()
+                if cursor != len(run.events):
+                    cursor = len(run.events)
+                    events = run.events[:cursor]
                     steps = progress_steps(events)
                     if steps != last_steps:
                         last_steps = steps
@@ -319,21 +416,40 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
                     if actions != last_actions:
                         last_actions = actions
                         yield _sse("evidence", actions)
-            finally:
-                # 浏览器关闭页面时继续保留名额，直到在途同步步骤真正退出。
-                run.stop.set()
+                if run.result is not None:
+                    yield _sse("result", _answer_payload(run.result))
+                    return
+                preview = run.preview
+                if preview != last_preview:
+                    last_preview = preview
+                    yield _sse("answer_preview", {"text": preview})
+                if cursor != len(run.events) or preview != run.preview or run.result is not None:
+                    continue
+                try:
+                    await asyncio.wait_for(run.changed.wait(), timeout=10)
+                except TimeoutError:
+                    yield ": pulse\n\n"
 
         return StreamingResponse(
             frames(), media_type="text/event-stream",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
+
+    @app.get("/api/runs/{run_id}/events")
+    async def run_events(run_id: str) -> Any:
+        """恢复仍在本进程中的任务订阅。"""
+        run = runs.get(run_id) or finished.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="本轮任务已过期，请重新提问。")
+        return stream_run(run)
 
     @app.post("/api/runs/{run_id}/stop", status_code=204, response_model=None)
     async def stop(run_id: str) -> Any:
         """只通知对应运行停止，SSE 在工作线程退出后报告终态。"""
 
-        if active_run is not None and active_run.id == run_id:
-            active_run.stop.set()
+        run = runs.get(run_id)
+        if run is not None:
+            run.stop.set()
         return Response(status_code=204)
 
     return app

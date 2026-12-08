@@ -2,22 +2,35 @@
 import { byId, element, json, postJSON } from "./ui.js";
 
 export const BUDGET_LABELS = {
-  searches: "检索轮数", opens: "原文阅读次数", deadline_seconds: "截止时间（秒）",
-  decisions: "决策调用次数", llm_calls: "模型调用次数", rerank_pairs: "重排对数",
-  reranker_input: "基础重排候选数", evidence_tokens: "证据预算（token）", reuse_evidence: "复用会话证据",
+  searches: "检索上限", opens: "原文回读上限", deadline_seconds: "截止时间（秒）",
+  decisions: "决策调用上限", llm_calls: "模型总调用上限", rerank_pairs: "重排对数",
+  reranker_input: "基础重排候选数", evidence_tokens: "原文窗口上限（token）", reuse_evidence: "复用会话证据",
 };
 
+const SETTINGS_BUDGET_KEYS = ["searches", "opens", "reranker_input", "evidence_tokens", "reuse_evidence"];
+
+/** 旧会话只恢复当前设置页仍可编辑的参数。 */
+export function workbenchPreferences(saved) {
+  if (saved == null) return undefined;
+  const { searches, opens, reuse_evidence } = saved;
+  return { searches, opens, reuse_evidence };
+}
+
 export function budgetValue(value) {
+  if (value === null) return "未设置";
   return typeof value === "boolean" ? (value ? "开启" : "关闭") : String(value);
 }
 
 export function initAgentSettings({ currentThread, titleOf, persist }) {
   const form = byId("agent-settings-form");
-  const fields = { searches: byId("setting-searches"), opens: byId("setting-opens"), deadline_seconds: byId("setting-deadline") };
+  const fields = {
+    searches: byId("setting-searches"), opens: byId("setting-opens"),
+  };
   const message = byId("settings-message");
   const saveButton = byId("save-agent-settings");
   const resetButton = byId("reset-agent-settings");
   let defaults;
+  let bounds;
   let revision = 0;
 
   function notify(text) {
@@ -27,13 +40,13 @@ export function initAgentSettings({ currentThread, titleOf, persist }) {
 
   function showBudget(effective) {
     const rows = [];
-    for (const [key, title] of Object.entries(BUDGET_LABELS)) {
+    for (const key of SETTINGS_BUDGET_KEYS) {
       const value = element("dd");
       value.append(element("span", "", budgetValue(effective[key])));
       if (effective[key] !== defaults[key]) {
         value.append(element("small", "settings-default", "服务默认 " + budgetValue(defaults[key])));
       }
-      rows.push(element("dt", "", title), value);
+      rows.push(element("dt", "", BUDGET_LABELS[key]), value);
     }
     byId("settings-effective").replaceChildren(...rows);
   }
@@ -47,11 +60,16 @@ export function initAgentSettings({ currentThread, titleOf, persist }) {
     resetButton.disabled = true;
     byId("settings-effective").replaceChildren();
     try {
-      defaults ??= (await json("/api/agent/settings")).defaults;
+      if (!defaults) ({ defaults, bounds } = await json("/api/agent/settings"));
       if (stamp !== revision) return;
       for (const [key, field] of Object.entries(fields)) {
+        // 静态文件可能先更新；通过后端公布的范围确认字段已经可用。
+        const [min, max] = bounds[key] ?? [];
+        field.disabled = min === undefined;
+        field.min = min ?? "";
+        field.max = max ?? "";
         field.value = item.settings?.[key] ?? "";
-        field.placeholder = String(defaults[key]);
+        field.placeholder = defaults[key] ?? "";
       }
       byId("setting-memory").checked = item.settings?.reuse_evidence ?? defaults.reuse_evidence;
       const effective = item.settings ? await json("/api/agent/settings", postJSON(item.settings)) : defaults;
@@ -69,7 +87,7 @@ export function initAgentSettings({ currentThread, titleOf, persist }) {
     const stamp = revision;
     const settings = { reuse_evidence: byId("setting-memory").checked };
     for (const [key, field] of Object.entries(fields)) {
-      if (field.value !== "") settings[key] = field.valueAsNumber;
+      if (!field.disabled && field.value !== "") settings[key] = field.valueAsNumber;
     }
     saveButton.disabled = true;
     resetButton.disabled = true;

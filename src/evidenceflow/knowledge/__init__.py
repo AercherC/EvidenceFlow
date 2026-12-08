@@ -9,7 +9,7 @@ from evidenceflow.knowledge.job import (
 from evidenceflow.knowledge.lifecycle import (
     ActiveCollectionError,
     ActiveIndexProtectedError,
-    ChromaFlagWriter,
+    MilvusFlagWriter,
     CollectionValidationReport,
     IndexLifecycle,
     IndexPointer,
@@ -17,7 +17,6 @@ from evidenceflow.knowledge.lifecycle import (
     LifecycleState,
     StagingBuildCoordinator,
     build_staging_collection_name,
-    make_chroma_flag_writer,
     validate_collection,
 )
 from evidenceflow.knowledge.manifest import (
@@ -51,7 +50,7 @@ __all__ = [
     "BuildJob",
     "BuildJobStore",
     "BuildJobTracker",
-    "ChromaFlagWriter",
+    "MilvusFlagWriter",
     "CollectionValidationReport",
     "CURRENT_CLEANER_VERSION",
     "CURRENT_CHUNKER_VERSION",
@@ -77,7 +76,6 @@ __all__ = [
     "current_pipeline_from_settings",
     "decide_rebuild",
     "load_manifest",
-    "make_chroma_flag_writer",
     "manifest_sources_from_documents",
     "save_manifest",
     "stable_hash",

@@ -157,7 +157,8 @@ def terminate_node(state: AgentState, deps: AgentDeps) -> AgentState:
         )
         terminal = Terminal(reason="answered", support="partial" if partial else "full")
     else:
-        terminal = Terminal(reason="insufficient_context", support="none")
+        reason = "clarification_required" if state.answer.clarification_required else "insufficient_context"
+        terminal = Terminal(reason=reason, support="none")
     return state.model_copy(update={"terminal": terminal})
 
 

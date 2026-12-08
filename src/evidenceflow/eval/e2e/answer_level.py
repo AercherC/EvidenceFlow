@@ -1,4 +1,7 @@
-"""Deterministic answer-level grading and the paired test that compares two configurations.
+"""历史关键词口径及配对统计；完整业务验收使用 answer_contract 的 v2 合同。
+
+本模块的 passed 只代表冻结题集关键词规则通过，不检查完整语义、排除条件或引文支持。
+保留函数与旧报告语义，以便重现历史；新增评测不能将它当作整题正确率。
 
 Why this module exists
 ---------------------
@@ -78,7 +81,7 @@ def gradable_claims(case: Mapping[str, Any]) -> tuple[list[dict], list[dict]]:
 
 
 def grade_answer(case: Mapping[str, Any], answer_text: str, status: str) -> tuple[bool, int, int, int]:
-    """返回通过标记、必需论断数、命中数和禁止论断命中数。
+    """返回历史关键词通过标记、必需论断数、命中数和禁止论断命中数。
 
     状态符合题集规则且未命中禁止论断时，允许的拒答通过；正式作答还需覆盖全部可评分论断。
     """

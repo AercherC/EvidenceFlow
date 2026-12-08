@@ -47,7 +47,7 @@ class IndexPointer(BaseModel):
     """Immutable index identity summary of the active/staging/previous pointers."""
 
     knowledge_base_id: str = Field(min_length=1, description="所属知识库 ID。")
-    collection_name: str = Field(min_length=1, description="绑定的 Chroma Collection 名称。")
+    collection_name: str = Field(min_length=1, description="绑定的 Milvus Collection 名称。")
     index_signature: str = Field(min_length=1, description="绑定的 indexed representation 身份。")
     manifest_path: str = Field(min_length=1, description="对应 manifest 的相对或绝对路径。")
     document_count: int = Field(ge=0, description="该索引的逻辑文档数量。")
@@ -213,7 +213,7 @@ class StagingBuildCoordinator:
 
 
 # Total length of a staging name: base prefix 24 + "-" + base short hash 8 + "__staging__" 11 +
-# signature prefix 16 = 60, below Chroma's 63-character name limit.
+# signature prefix 16 = 60, below Milvus's 63-character name limit.
 _STAGING_BASE_PREFIX = 24
 _STAGING_BASE_HASH = 8
 _STAGING_SIGNATURE_PREFIX = 16
@@ -245,7 +245,7 @@ def build_staging_collection_name(
 
     if not base_collection.strip() or not index_signature.strip():
         raise ValueError("base_collection and index_signature must not be empty")
-    # Keep only the characters Chroma allows and truncate to the name-length limit; leading and
+    # Keep only the characters Milvus allows and truncate to the name-length limit; leading and
     # trailing . and - are not allowed, so strip them.
     safe_base = (
         re.sub(r"[^A-Za-z0-9._-]", "-", base_collection)[:_STAGING_BASE_PREFIX].strip(".-")
@@ -402,7 +402,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 LifecycleFlagWriter = Callable[..., bool | None]
-"""Set the Chroma ``lifecycle`` flag of one Collection (collection name, target status, ``missing_ok``).
+"""Set the Milvus ``lifecycle`` flag of one Collection (collection name, target status, ``missing_ok``).
 
 Returns whether the flag was written; a writer that meets a missing Collection with
 ``missing_ok=True`` returns False instead of raising, so a caller can mark a Collection that is
@@ -419,64 +419,21 @@ class LifecycleMetadataMismatch(RuntimeError):
     """
 
 
-class ChromaFlagWriter:
-    """Rewrite one Collection's ``lifecycle`` metadata through an existing Chroma client.
-
-    Chroma's ``modify`` replaces a Collection's metadata wholesale and rejects metadata containing
-    the legacy ``hnsw:space`` key, so the existing fields are read back, that obsolete key is
-    dropped, and everything else is preserved. The distance metric is fixed by the Collection
-    configuration and is unaffected by a metadata rewrite (measured on Chroma 1.5.9). A collection
-    already at the requested status is left untouched, which keeps every transition idempotent.
-
-    ``missing_ok`` exists for exactly one call site. ``prepare_staging`` runs *before* the builder
-    creates the staging Collection, so a strict ``get_collection`` there raises ``NotFoundError`` on
-    every real build. Passing ``missing_ok=True`` returns False and leaves the flag to whoever
-    creates the Collection (the real builder already sets ``lifecycle=STAGING`` on creation).
-    Activation and rollback stay strict: a missing serving collection is a real error.
-    """
-
+class MilvusFlagWriter:
+    """沿用生命周期提交顺序，将标记写入 Milvus 集合属性。"""
     def __init__(self, client: Any) -> None:
         self.client = client
 
-    def __call__(
-        self,
-        collection_name: str,
-        status: LifecyclePointerStatus,
-        *,
-        missing_ok: bool = False,
-    ) -> bool:
-        try:
-            collection = self.client.get_collection(name=collection_name)
-        except Exception as exc:  # noqa: BLE001 - only the "not found" shape may be swallowed
-            if missing_ok and _is_missing_collection(exc):
+    def __call__(self, collection_name: str, status: LifecyclePointerStatus, *, missing_ok: bool = False) -> bool:
+        from evidenceflow.storage.milvus import collection_metadata, write_collection_metadata
+        metadata = collection_metadata(self.client, collection_name)
+        if metadata is None:
+            if missing_ok:
                 return False
-            raise
-        merged = {
-            key: value
-            for key, value in (collection.metadata or {}).items()
-            if key != "hnsw:space"
-        }
-        if merged.get("lifecycle") == status:
-            return True
-        collection.modify(metadata={**merged, "lifecycle": status})
+            raise ValueError(f"Collection {collection_name!r} does not exist")
+        if metadata.get("lifecycle") != status:
+            write_collection_metadata(self.client, collection_name, {**metadata, "lifecycle": status})
         return True
-
-
-def _is_missing_collection(exc: BaseException) -> bool:
-    """Recognise Chroma's "collection does not exist" error without importing it at module scope."""
-
-    if type(exc).__name__ == "NotFoundError":
-        return True
-    message = str(exc).lower()
-    return "does not exist" in message and "collection" in message
-
-
-def make_chroma_flag_writer(persist_path: str | Path) -> LifecycleFlagWriter:
-    """Build the production ``flag_writer`` against a Chroma persist directory."""
-
-    import chromadb
-
-    return ChromaFlagWriter(chromadb.PersistentClient(path=str(persist_path)))
 
 
 class IndexLifecycle:
@@ -490,7 +447,7 @@ class IndexLifecycle:
     a state whose Collections runtime refuses to open, so the writer is injected here instead and
     every state transition owns both records.
 
-    ``flag_writer`` stays optional so pure pointer tests can run without Chroma. When it is absent
+    ``flag_writer`` stays optional so pure pointer tests can run without Milvus. When it is absent
     the transitions keep their historical pointer-only behaviour, and ``verify_consistency`` reports
     the resulting disagreement instead of hiding it."""
 
@@ -756,9 +713,9 @@ class IndexLifecycle:
         )
 
     def discard_staging(self) -> LifecycleState:
-        """Clear only the staging pointer; active/previous are untouched and no Chroma collection is deleted.
+        """Clear only the staging pointer; active/previous are untouched and no Milvus collection is deleted.
 
-        The caller is responsible for deleting the staging collection through the Chroma API first and
+        The caller is responsible for deleting the staging collection through the Milvus API first and
         for confirming beforehand that it is neither active nor previous; this method only maintains the
         pointer, avoiding hand-edited JSON. When staging is already null it returns immediately without
         rewriting the state file.
@@ -766,7 +723,7 @@ class IndexLifecycle:
         The discarded Collection's flag is deliberately untouched. It is being deleted by the caller;
         rewriting its flag to some "orphan" value would invent a fourth lifecycle state that nothing
         else understands, and a failed deletion would then leave a Collection claiming a status no
-        reader handles. ``scripts/prune_chroma_collections.py`` protects only names referenced by the
+        reader handles. ``scripts/prune_collections.py`` protects only names referenced by the
         pointer file, so an undeleted staging Collection is unreferenced and prunable -- which is the
         intended recovery path. ``verify_consistency`` reports it while the pointer still exists.
         """

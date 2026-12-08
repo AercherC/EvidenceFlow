@@ -1,9 +1,7 @@
 """PDF structural parsing: block-level elementization, section attribution and page-furniture removal.
 
-Porting layer promoted by Phase 13F: every pure function and decision rule is ported **verbatim** from the archived
-experiment scripts so the behaviour matches the frozen artifacts (no threshold or regex may be "improved along the way"
-in this file). The source scripts below were deleted in Stage A A4; if a comparison is needed they can be restored from
-the git tag ``stage-a-start``:
+结构解析沿用块坐标与文本分类；先拆开合块的数值表尾及下方表题，再按空间区域关联表题。
+历史脚本可从 Git 标签 ``stage-a-start`` 查阅。
 
 - ``detect_headings`` / ``resolve_section`` / ``detect_document_furniture`` /
   ``page_level_furniture_spans``: from ``experiments/run_phase13_kb_chunk_audit.py``
@@ -31,6 +29,9 @@ from typing import Any, Sequence
 import pymupdf
 
 from evidenceflow.domain.document import Document, DocumentSegment
+from evidenceflow.ingestion.ruled_group_grid import grouped_numeric_rows
+from evidenceflow.ingestion.ruled_text_grid import mixed_text_rows
+from evidenceflow.ingestion.tables import follows_table_columns, has_numeric_cells
 
 # --------------------------------------------------------------------------------------
 # Text-structure recognition rules (the same definition as 13A; its regexes are ported directly
@@ -39,13 +40,16 @@ from evidenceflow.domain.document import Document, DocumentSegment
 # Key constraint (a Phase 13 measurement): PyMuPDF flattens a two-column page into one text
 # stream, so captions often share a line with body text; and the BGE-M3 (XLM-R SentencePiece)
 # decode collapses newlines into spaces.
-# 文本诊断保留行内图表引用。结构分类只检查 PDF 块首，避免把含图表引用的正文移出正文流。
+# 文本诊断保留行内图表引用。初步分类只检查块首；数值表尾的独立表题行由后续坐标拆分处理。
 # --------------------------------------------------------------------------------------
 
 _FIGURE_ANY = re.compile(r"(?:Figure|Fig\.)\s*(\d{1,2})\b")
 _FIGURE_CAPTION_FORM = re.compile(r"(?:Figure|Fig\.)\s*(\d{1,2})\s*[:.]\s*[A-Z]")
-_TABLE_ANY = re.compile(r"(?:Table|Tab\.)\s*(\d{1,2})\b")
-_TABLE_CAPTION_FORM = re.compile(r"(?:Table|Tab\.)\s*(\d{1,2})\s*[:.]\s*[A-Z]")
+_TABLE_ANY = re.compile(r"\b(?:Table|Tab\.)\s*(\d{1,2})\b(?![.-]\d)", re.I)
+# 表号与分隔符定义题注；正文首字可以是引号、小写字母或数字。
+_TABLE_CAPTION_FORM = re.compile(r"(?:Table|Tab\.)\s*(\d{1,2})\s*[:.]\s*\S")
+# 续页常只写表号与 continued；限定整块，避免误收正文中的表格引用。
+_TABLE_CONTINUED = re.compile(r"(?:Table|Tab\.)\s*\d{1,2}\s*\(\s*continued\s*\)\s*\.?", re.I)
 _ALGORITHM_BLOCK = re.compile(r"Algorithm\s*(\d{1,2})\b")
 # Raw LaTeX command leakage: some PDFs store the LaTeX source directly in the formula text layer,
 # which cannot be made semantic after extraction.
@@ -70,6 +74,13 @@ _NUMBERED_HEADING = re.compile(
 _SPLIT_NUMBERED_HEADING = re.compile(
     r"(?m)^[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?[ \t]*\n[ \t]*([A-Z][^\n]{1,80}?)[ \t]*$"
 )
+_APPENDIX_HEADING = re.compile(
+    r"[ \t]*(?:(?P<prefix>(?i:appendix))[ \t]+)?(?P<number>[A-Z](?:\.\d{1,2}){0,3})[.:]?"
+    r"(?:(?P<separator>[ \t]*\n[ \t]*|[ \t]+)(?P<title>[A-Z][^\n]{1,80}?))?[ \t]*"
+)
+_APPENDIX_ROOTS = {"appendix", "supplementary material"}
+_REFERENCE_ROOTS = {"references", "bibliography"}
+_APPENDIX_INTRO = re.compile(r"(?im)^[ \t]*in (?:this|the) (?:appendix|supplementary material),")
 _NAMED_HEADINGS = [
     "abstract",
     "introduction",
@@ -93,6 +104,7 @@ _NAMED_HEADINGS = [
     "conclusion and future work",
     "limitations",
     "references",
+    "bibliography",
     "acknowledgements",
     "acknowledgments",
     "appendix",
@@ -166,6 +178,81 @@ TABLE_NUMERIC_MIN_TOKENS = 4
 # --------------------------------------------------------------------------------------
 
 
+def _heading_title_is_valid(title: str) -> bool:
+    """编号标题沿用同一套短标题约束，排除引用、图表正文和公式。"""
+    return (3 <= len(title) and len(title.split()) <= 8 and title[-1] not in ",.;:"
+            and not (_HEADING_REJECT.search(title) or _CITATION_LIKE.search(title) or _HEADING_MATH.search(title)))
+
+
+def _appendix_candidates(
+    segment: DocumentSegment, segment_index: int, blocks: Sequence[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """只识别完整标题块；没有块坐标时使用单行，禁止跨块拼接字母和正文。"""
+    if blocks is None:
+        texts = ((m.start(), m[0]) for m in re.finditer(r"(?m)^.+$", segment.content))
+    else:
+        texts = ((block["char_start"], block["raw_text"].rstrip("\n")) for block in blocks if block["is_text"])
+    candidates = []
+    for offset, text in texts:
+        match = _APPENDIX_HEADING.fullmatch(text)
+        if match is None:
+            continue
+        title, number, prefix = (match["title"] or "").strip(), match["number"], match["prefix"]
+        level = number.count(".") + 1
+        if not (_heading_title_is_valid(title) or not title and prefix and level == 1):
+            continue
+        label = f"Appendix {number}" if level == 1 else number
+        candidates.append({
+            "segment_index": segment_index, "char_offset": offset, "page_number": segment.page_number,
+            "level": level, "number": number, "title": f"{label} {title}" if title else label, "kind": "appendix",
+            "explicit": prefix is not None, "split": "\n" in (match["separator"] or ""),
+        })
+    return candidates
+
+
+def _ordered_headings(headings: list[dict[str, Any]], segments: Sequence[DocumentSegment]) -> list[dict[str, Any]]:
+    """裸字母需要已确认的附录范围，或在文献之后用同块分行、同页 A/B 或显式前言开启。"""
+    headings.sort(key=lambda item: (item["segment_index"], item["char_offset"], item["kind"] == "named"))
+    following_b = {h["segment_index"]: h["char_offset"] for h in headings
+                   if h["kind"] == "appendix" and h["number"] == "B"}
+    kept: list[dict[str, Any]] = []
+    top = None
+    for heading in headings:
+        page, offset = heading["segment_index"], heading["char_offset"]
+        if (kept and kept[-1]["segment_index"] == page and offset - kept[-1]["char_offset"] <= 2
+                and kept[-1]["kind"] in {"numbered", "appendix"}):
+            continue
+        if heading["kind"] == "appendix":
+            previous = top["title"].casefold() if top else ""
+            parent_letter = top["number"] if top and top["kind"] == "appendix" else None
+            letter = heading["number"][0]
+            after_references = previous in _REFERENCE_ROOTS
+            intro = None
+            if after_references:
+                start = top["char_offset"] if top["segment_index"] == page else 0
+                intro = _APPENDIX_INTRO.search(segments[page].content, start, offset)
+            if heading["level"] > 1:
+                accepted = letter == parent_letter
+            else:
+                following_parent = parent_letter is not None and ord(letter) == ord(parent_letter) + 1
+                starts_after_references = after_references and letter == "A" and (
+                    heading["split"] or intro is not None or following_b.get(page, -1) > offset
+                )
+                accepted = letter != parent_letter and (
+                    heading["explicit"] or previous in _APPENDIX_ROOTS or following_parent or starts_after_references
+                )
+            if not accepted:
+                continue
+            if intro is not None:
+                # 明示的附录前言结束文献范围；同页更早的文献条目仍归参考文献。
+                top["section_end"] = (page, intro.start())
+            heading = {key: value for key, value in heading.items() if key not in {"split", "explicit"}}
+        kept.append(heading)
+        if heading["level"] == 1:
+            top = heading
+    return kept
+
+
 def detect_headings(
     segments: Sequence[DocumentSegment], *, page_blocks: dict[int, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -180,16 +267,19 @@ def detect_headings(
     2. Named headings: must not be all lowercase, and must occur only once in the whole document
        ("Methods" was actually a Table column header appearing 7 times, all excluded).
     3. When the numbered and named rules hit the same position, keep only the numbered heading.
-    4. A heading is only valid inside the Segment it belongs to (a Segment boundary is a PDF page boundary).
+    4. 标题坐标保持在原页，章节范围可延续到下一个标题或明确的范围边界。
     """
 
     numbered: list[dict[str, Any]] = []
     named: list[dict[str, Any]] = []
+    appendices: list[dict[str, Any]] = []
     for segment_index, segment in enumerate(segments):
         content = segment.content
+        blocks = page_blocks.get(segment.page_number) if page_blocks is not None else None
+        appendices.extend(_appendix_candidates(segment, segment_index, blocks))
         matches = [(m.start(), m[1], m[2]) for m in _NUMBERED_HEADING.finditer(content)]
         # 只补识别完整同块标题，避免把上一块的表格数字与下一块正文拼成标题。
-        for block in (page_blocks or {}).get(segment.page_number, ()):
+        for block in blocks or ():
             if not block["is_text"]:
                 continue
             match = _SPLIT_NUMBERED_HEADING.fullmatch(block["raw_text"].rstrip("\n"))
@@ -199,13 +289,7 @@ def detect_headings(
             title = title.strip()
             major = int(number.split(".")[0])
             # Rule 1: filter on numbering and title shape.
-            if major > 20 or len(title) < 3 or len(title.split()) > 8:
-                continue
-            if _HEADING_REJECT.search(title) or _CITATION_LIKE.search(title):
-                continue
-            if _HEADING_MATH.search(title):
-                continue
-            if title[-1] in ",.;:":
+            if major > 20 or not _heading_title_is_valid(title):
                 continue
             numbered.append(
                 {
@@ -251,59 +335,37 @@ def detect_headings(
     title_counts = Counter(heading["title"].lower() for heading in named)
     kept_named = [heading for heading in named if title_counts[heading["title"].lower()] == 1]
 
-    headings = kept_numbered + kept_named
-    # Rules 3 / 4: sort in document order and deduplicate numbered/named hits at the same position.
-    headings.sort(
-        key=lambda item: (
-            item["segment_index"],
-            item["char_offset"],
-            item["kind"] != "numbered",
-        )
-    )
-    deduped: list[dict[str, Any]] = []
-    for heading in headings:
-        if (
-            deduped
-            and deduped[-1]["segment_index"] == heading["segment_index"]
-            and abs(deduped[-1]["char_offset"] - heading["char_offset"]) <= 2
-            and deduped[-1]["kind"] == "numbered"
-        ):
-            continue
-        deduped.append(heading)
-    return deduped
+    return _ordered_headings(kept_numbered + kept_named + appendices, segments)
 
 
 def resolve_section(
     headings: Sequence[dict[str, Any]], segment_index: int, char_offset: int
 ) -> dict[str, Any]:
-    """Return the section hierarchy path that owns the given character position.
+    """按原文位置解析章和最近的小节，保留跨页延续并遵守显式结束边界。"""
+    section, _ = _section_at(headings, segment_index, char_offset)
+    return section
 
-    Rule: the nearest numbered/named heading before that position is the section; the nearest deeper heading below it is
-    the subsection. A heading is only valid inside its own Segment (a Segment boundary is a PDF page boundary, so a
-    heading never continues across pages).
-    """
 
-    applicable = [
-        heading
-        for heading in headings
-        if heading["segment_index"] <= segment_index
-        and (heading["segment_index"] < segment_index or heading["char_offset"] <= char_offset)
-    ]
-    if not applicable:
-        return {"section": None, "subsection": None, "section_path": []}
-
-    top = None
-    sub = None
-    for heading in applicable:
+def _section_at(
+    headings: Sequence[dict[str, Any]], segment_index: int, char_offset: int,
+) -> tuple[dict[str, Any], int | None]:
+    """章节名称和主标题 ID 共享一次归属判定。"""
+    position = (segment_index, char_offset)
+    top_index = None
+    subsection = None
+    for index, heading in enumerate(headings):
+        if (heading["segment_index"], heading["char_offset"]) > position:
+            continue
         if heading["level"] <= 1:
-            top = heading
-            sub = None
+            top_index, subsection = index, None
         else:
-            sub = heading
-    section_title = top["title"] if top else None
-    subsection_title = sub["title"] if sub else None
-    path = [item for item in (section_title, subsection_title) if item]
-    return {"section": section_title, "subsection": subsection_title, "section_path": path}
+            subsection = heading["title"]
+    top = headings[top_index] if top_index is not None else None
+    if top is not None and (end := top.get("section_end")) is not None and position >= end:
+        top, top_index, subsection = None, None, None
+    section = top["title"] if top is not None else None
+    path = [title for title in (section, subsection) if title is not None]
+    return {"section": section, "subsection": subsection, "section_path": path}, top_index
 
 
 # --------------------------------------------------------------------------------------
@@ -536,7 +598,7 @@ def _block_lines(text: str) -> list[str]:
 
 
 def _digit_ratio(text: str) -> float:
-    """Compute the share of numeric tokens in the text, used to identify table bodies."""
+    """按数字占比识别表体，计算量等科学计数法也计入。"""
 
     tokens = [tok for tok in re.split(r"\s+", text) if tok]
     if not tokens:
@@ -544,7 +606,7 @@ def _digit_ratio(text: str) -> float:
     numeric = sum(
         1
         for tok in tokens
-        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?", tok.strip("()[],;"))
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?", tok.strip("()[],;"))
     )
     return numeric / len(tokens)
 
@@ -559,17 +621,13 @@ def _line_stats(text: str) -> tuple[int, float]:
     return len(lines), sum(words) / len(lines)
 
 
-def _is_table_body(text: str) -> bool:
-    """Decide whether a block immediately following a caption is a table body.
-
-    Two mutually independent signals (either one suffices):
-      1. Many short lines: >=3 non-empty lines averaging <=2.5 words per line (table header rows / short cell values);
-      2. Numeric density: >=4 tokens with a numeric share >=0.30 (purely numeric data rows).
-    A body-text paragraph triggers neither signal.
-    """
+def _is_table_body(text: str, *, before_caption: bool = False) -> bool:
+    """表题后的短行可作表头；表题前要求多行且数字密集，避免把前段末尾当成表格。"""
 
     line_count, avg_words = _line_stats(text)
-    if line_count >= TABLE_CELL_MIN_LINES and avg_words <= TABLE_CELL_MAX_WORDS_PER_LINE:
+    if before_caption and line_count < TABLE_CELL_MIN_LINES:
+        return False
+    if not before_caption and line_count >= TABLE_CELL_MIN_LINES and avg_words <= TABLE_CELL_MAX_WORDS_PER_LINE:
         return True
     tokens = [tok for tok in re.split(r"\s+", text) if tok]
     if len(tokens) >= TABLE_NUMERIC_MIN_TOKENS and _digit_ratio(text) >= TABLE_NUMERIC_RATIO:
@@ -577,7 +635,15 @@ def _is_table_body(text: str) -> bool:
     return False
 
 
-def _classify_block_text(text: str) -> str:
+def _looks_like_equation(text: str) -> bool:
+    """符号密度只作弱判断，大写缩写内部的连字符不计作减号。"""
+    if len(text.strip()) > 200:
+        return False
+    symbols = re.sub(r"(?m)^[A-Z]{2,}-[\w/]+$", "", text)
+    return len(re.findall(r"[=+\-×÷∑∈≤≥]", symbols)) >= 3
+
+
+def _classify_block_text(text: str, *, infer_equations: bool = True) -> str:
     """Decide the element type from a single block's text (excluding the table-body continuation rule, which needs context).
 
     Priority: caption > reference entry > equation > body text. The "caption shape" check is deliberately given priority
@@ -591,7 +657,7 @@ def _classify_block_text(text: str) -> str:
     # 只有块首的图表标签才表示图注，段落中出现图号不改变正文类型。
     if _FIGURE_CAPTION_FORM.match(lines[0].lstrip()):
         return "figure_caption"
-    if _TABLE_CAPTION_FORM.match(lines[0].lstrip()):
+    if _TABLE_CAPTION_FORM.match(text.lstrip()) or _TABLE_CONTINUED.fullmatch(text.strip()):
         return "table_caption"
     # An all-caps "TABLE N" occupying the first line (the caption style of papers such as
     # adapointr, with no colon):
@@ -609,8 +675,7 @@ def _classify_block_text(text: str) -> str:
         return "equation"
     if any(_EQUATION_NUMBER_ONLY.fullmatch(line.strip()) for line in lines):
         return "equation"
-    # A short block dominated by math operators is usually a display equation.
-    if len(joined) <= 200 and len(re.findall(r"[=+\-×÷∑∈≤≥]", joined)) >= 3:
+    if infer_equations and _looks_like_equation(text):
         return "equation"
     return "paragraph"
 
@@ -626,6 +691,217 @@ def _element_id(document_id: str, page_number: int, block_index: int) -> str:
 
     payload = f"{document_id}|p{page_number}|b{block_index}"
     return "el-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _extend_caption(caption: dict, block: dict) -> bool:
+    """按连续字符、相同行宽与行距恢复被 PDF 拆开的表题段落。"""
+    if caption["element_type"] != "table_caption" or caption["char_end"] != block["char_start"]:
+        return False
+    x, top, right, bottom = caption["bbox"]
+    bx, by, br, end = block["bbox"]
+    height = (bottom - top) / len(caption["text"].splitlines())
+    if max(abs(bx - x), abs(br - right), abs(by - bottom)) > height / 2:
+        return False
+    if end <= bottom or _is_table_body(block["raw_text"]):
+        return False
+    caption["text"] += block["raw_text"]
+    caption["char_end"] = block["char_end"]
+    caption["bbox"] = [min(x, bx), top, max(right, br), end]
+    return True
+
+
+def _split_trailing_table_captions(blocks: list[dict]) -> list[dict]:
+    """拆开PDF合并的数值表尾与下方表题，让表格归属先于页眉页脚过滤。
+
+    沿用已提取的词坐标划界，字符偏移仍指向原文；新表题使用本页未占用的块号。
+    只有表题之前确有数值表体才拆分，正文里提及表号不会触发。
+    """
+    result = []
+    next_index = max((b["block_index"] for b in blocks), default=-1) + 1
+    for block in blocks:
+        lines = block["text"].splitlines(keepends=True)
+        split = next((i for i, line in enumerate(lines) if i > 0 and
+                      _TABLE_CAPTION_FORM.match(line.lstrip())), None)
+        if split is None:
+            result.append(block)
+            continue
+        prefix, caption = "".join(lines[:split]), "".join(lines[split:])
+        words = block.get("table_words", [])
+        body_words = [w for w in words if w[6] < split]
+        caption_words = [w for w in words if w[6] >= split]
+        numeric = has_numeric_cells(body_words) or _digit_ratio(prefix) >= TABLE_NUMERIC_RATIO
+        if not (_is_table_body(prefix) and numeric and body_words and caption_words):
+            result.append(block)
+            continue
+        boundary = block["char_start"] + len(prefix)
+        for text, selected, kind, index, start, end in (
+            (prefix, body_words, "paragraph", block["block_index"], block["char_start"], boundary),
+            (caption, caption_words, "table_caption", next_index, boundary, block["char_end"]),
+        ):
+            bbox = [min(w[0] for w in selected), min(w[1] for w in selected),
+                    max(w[2] for w in selected), max(w[3] for w in selected)]
+            result.append({**block, "text": text, "table_words": selected, "bbox": bbox,
+                           "element_type": kind, "block_index": index, "char_start": start,
+                           "char_end": end, "heading": None})
+        next_index += 1
+    return result
+
+
+def _bind_ruled_tables(page, blocks: list[dict], words: list[tuple], document_id: str, page_number: int) -> None:
+    """仅在表题邻接的同宽横线区域可唯一恢复时绑定原词、块和矩形表。"""
+    captions = [b for b in blocks if b["element_type"] == "table_caption"]
+    if not captions:
+        return
+    lines = []
+    for drawing in page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] != "l":
+                continue
+            a, b = item[1:3]
+            if abs(a.y - b.y) <= 0.5 and abs(a.x - b.x) >= 40:
+                lines.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2))
+    if not lines:
+        return
+    for caption in captions:
+        x, top, right, _ = caption["bbox"]
+        height = max((w[3] - w[1] for w in words if w[5] == caption["block_index"]), default=10)
+        candidates = [line for line in lines if line[2] <= top and top - line[2] <= 3 * height
+                      and min(right, line[1]) - max(x, line[0]) > .5 * (right - x)]
+        if not candidates:
+            continue
+        distance = min(top - line[2] for line in candidates)
+        bottom_lines = [line for line in candidates if abs(top - line[2] - distance) < 0.5]
+        if len(bottom_lines) != 1:
+            continue
+        left, edge, bottom = bottom_lines[0]
+        width = edge - left
+        if any(other is not caption and 0 <= other["bbox"][1] - bottom <= 3 * height
+               and min(edge, other["bbox"][2]) - max(left, other["bbox"][0]) > .5 * width
+               for other in captions):
+            continue  # 一个区域邻接多个候选表题时不猜归属。
+        peers = sorted((line for line in lines if line[2] <= bottom and
+                        abs(line[0] - left) <= .02 * width and abs(line[1] - edge) <= .02 * width),
+                       key=lambda line: line[2], reverse=True)
+        family = [peers[0]]
+        for line in peers[1:]:
+            # 相同栏宽的邻表必须以题注为界，不能跨题注并表。
+            if any(other is not caption and line[2] < other["bbox"][1] < family[-1][2]
+                   and min(edge, other["bbox"][2]) > max(left, other["bbox"][0]) for other in captions):
+                break
+            family.append(line)
+        if len(family) < 3:
+            continue
+        upper = family[-1][2]
+        selected = [w for w in words if left <= (w[0] + w[2]) / 2 <= edge
+                    and upper <= (w[1] + w[3]) / 2 <= bottom]
+        if not selected:
+            continue
+        if any(w[0] < left - 1 or w[2] > edge + 1 or w[1] < upper - 1 or w[3] > bottom + 1
+               for w in selected):
+            continue  # 横线只截断了部分文字，不能把邻栏或标题当作表体。
+        selected_set = set(selected)
+        ids = {w[5] for w in selected}
+        owners = [b for b in blocks if b["block_index"] in ids]
+        if ids != {b["block_index"] for b in owners}:
+            continue  # 每个参与重建的词都必须能回溯到独立原文块。
+        # 一个文本块跨越区域边界时无法提供干净的原文来源，放弃绑定。
+        if any(w[5] in ids and w not in selected_set for w in words):
+            continue
+        rows = grouped_numeric_rows(selected) or mixed_text_rows(selected)
+        if not rows or len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
+            continue
+        if any(not isinstance(cell, str) or "\t" in cell or "\n" in cell for row in rows for cell in row):
+            continue
+        identity = _element_id(document_id, page_number, caption["block_index"])
+        caption["table_rows"] = rows
+        for owner in owners:
+            owner.update(element_type="table", on_furniture=False, parent_id=identity)
+
+
+def _bind_table_regions(blocks: list[dict], document_id: str, page: int) -> None:
+    """先按空间邻接形成完整区域，再双向选择表题；原文流顺序不决定表格归属。"""
+    def overlaps(a, b):
+        return min(a[2], b[2]) > max(a[0], b[0])
+
+    def bounds(items):
+        return [min(x["bbox"][0] for x in items), min(x["bbox"][1] for x in items),
+                max(x["bbox"][2] for x in items), max(x["bbox"][3] for x in items)]
+
+    def line_height(item):
+        words = item.get("table_words", [])
+        return max((w[3] - w[1] for w in words), default=12.0)
+
+    # 表头首格可能与章节名重名；空间区域证据优先于暂定的标题分类。
+    candidates = [b for b in blocks if b["element_type"] in {"paragraph", "title"} and _is_table_body(b["text"])]
+    captions = [b for b in blocks if b["element_type"] == "table_caption" and not b.get("table_rows")]
+    regions = []
+    # 块间空白及夹在中间的正文/表题形成边界，避免两张表因共享列坐标而串联。
+    for item in sorted(candidates, key=lambda b: (b["bbox"][1], b["bbox"][0])):
+        related = []
+        for region in regions:
+            box = bounds(region)
+            gap = item["bbox"][1] - box[3]
+            if not overlaps(box, item["bbox"]) or gap > 2 * max(line_height(item), *(line_height(r) for r in region)):
+                continue
+            # 数值表尾后的纯文字区域必须延续原列；图像标签往往很近，但列布局不同。
+            if (gap >= 0 and not has_numeric_cells(item.get("table_words", []))
+                    and any(has_numeric_cells(r.get("table_words", [])) for r in region)
+                    and not follows_table_columns(item.get("table_words", []), region)):
+                continue
+            if any(b not in candidates and overlaps(box, b["bbox"]) and
+                   box[3] <= b["bbox"][1] < b["bbox"][3] <= item["bbox"][1] for b in blocks):
+                continue
+            related.append(region)
+        merged = [item]
+        for region in related:
+            merged.extend(region)
+            regions.remove(region)
+        regions.append(merged)
+
+    for region in regions:
+        # 仅短行不是表格证据：至少应包含数值，防止把三行正文吸入表题。
+        if not any(has_numeric_cells(b.get("table_words", [])) or
+                   _digit_ratio(b["text"]) >= TABLE_NUMERIC_RATIO for b in region):
+            continue
+        box = bounds(region)
+        choices = []
+        for caption in captions:
+            cb = caption["bbox"]
+            if not overlaps(box, cb):
+                continue
+            if cb[3] <= box[1]:
+                start, end = cb[3], box[1]
+            elif box[3] <= cb[1]:
+                start, end = box[3], cb[1]
+            else:
+                continue
+            if any(b is not caption and b not in region and overlaps(box, b["bbox"]) and
+                   start <= b["bbox"][1] < b["bbox"][3] <= end for b in blocks):
+                continue
+            choices.append((end - start, caption))
+        choices.sort(key=lambda pair: pair[0])
+        if not choices or (len(choices) > 1 and abs(choices[0][0] - choices[1][0]) < 1):
+            continue  # 两侧同样近时不猜归属。
+        caption = choices[0][1]
+        identity = _element_id(document_id, page, caption["block_index"])
+        for row in region:
+            row.update(element_type="table", on_furniture=False, parent_id=identity)
+        # 侧边组名可以跨多行、多块。只接受覆盖到行中心且位于表题范围内的唯一组名。
+        for row in region:
+            x, top, right, bottom = row["bbox"]
+            labels = [b for b in blocks if b["element_type"] == "paragraph" and b not in candidates
+                      and _line_stats(b["text"])[1] <= TABLE_CELL_MAX_WORDS_PER_LINE
+                      and caption["bbox"][0] <= b["bbox"][0] and 0 <= x-b["bbox"][2] <= 3*line_height(row)
+                      and b["bbox"][1]-1 <= (top+bottom)/2 <= b["bbox"][3]+1]
+            if len(labels) == 1:
+                label = labels[0]
+                row["table_group"] = " ".join(label["text"].split())
+                label.update(on_furniture=False, parent_id=identity)
+                # 组名独立保留，但不参加矩形列投影。
+                label["table_group_label"] = True
+        for label in blocks:
+            if label.get("table_group_label"):
+                label["element_type"] = "table"
 
 
 def _column_of(bbox: Sequence[float], page_width: float) -> str:
@@ -650,19 +926,69 @@ def _vertical_band(bbox: Sequence[float], page_height: float) -> str:
     return "body"
 
 
-def _governing_heading_id(
-    heading_records: Sequence[dict[str, Any]], segment_index: int, char_offset: int
-) -> int | None:
-    """Return the index in the heading list of the level<=1 heading owning this position (None when there is none)."""
+def _place_appendix_tables(
+    page_elements: list[dict[str, Any]], headings: Sequence[dict[str, Any]], segment_index: int,
+) -> list[dict[str, Any]]:
+    """将同页浮表归到唯一引用节，在表的原位置保留正文断点。"""
+    if not any(heading["segment_index"] == segment_index and heading["kind"] == "appendix" for heading in headings):
+        return page_elements
 
-    governing = None
-    for index, heading in enumerate(heading_records):
-        if heading["segment_index"] < segment_index or (
-            heading["segment_index"] == segment_index and heading["char_offset"] <= char_offset
-        ):
-            if heading["level"] <= 1:
-                governing = index
-    return governing
+    captions, bodies, references = defaultdict(list), defaultdict(list), defaultdict(list)
+    for element in page_elements:
+        kind = element["element_type"]
+        if kind == "table_caption" and (label := _TABLE_ANY.match(element["text"].lstrip())):
+            captions[label[1]].append(element)
+        elif kind == "table" and element.get("parent_id") is not None:
+            bodies[element["parent_id"]].append(element)
+        elif kind == "paragraph":
+            for number in set(_TABLE_ANY.findall(element["text"])):
+                references[number].append(element)
+
+    before = defaultdict(list)
+    moved = set()
+    for number, candidates in captions.items():
+        uses = references[number]
+        if len(candidates) != 1 or not uses or len({tuple(item["section_path"]) for item in uses}) != 1:
+            continue
+        caption = candidates[0]
+        if _TABLE_CONTINUED.fullmatch(caption["text"].strip()):
+            continue
+        anchor = uses[0]
+        heading_id = anchor["section_heading_id"]
+        if heading_id is None or anchor["section_path"] == caption["section_path"]:
+            continue
+        heading = headings[heading_id]
+        rows = bodies[caption["element_id"]]
+        if not rows or heading["kind"] != "appendix" or heading["segment_index"] != segment_index:
+            continue
+        group = [caption, *rows]
+        if any(item["char_end"] > heading["char_offset"] for item in group):
+            continue
+        # 章节阅读按逻辑顺序收录该表，原页、字符偏移、表体到表题的身份绑定沿用原值。
+        for item in group:
+            item.update({key: anchor[key] for key in ("section", "subsection", "section_path", "section_heading_id")})
+            moved.add(item["element_id"])
+        caption["parent_id"] = anchor["parent_id"]
+        before[anchor["element_id"]].extend(group)
+
+    if not moved:
+        return page_elements
+
+    ordered = []
+    source_break_pending = False
+    for element in page_elements:
+        element_id = element["element_id"]
+        if element_id in moved:
+            source_break_pending |= bool(element["text"].strip())
+            continue
+        # 断点跟随原表后的第一个仍会入库的元素，避免随后被过滤的家具或空块吞掉断点。
+        if (source_break_pending and element["element_type"] not in FURNITURE_ELEMENT_TYPES
+                and element["text"].strip()):
+            element["source_break_before"] = True
+            source_break_pending = False
+        ordered.extend(before.get(element_id, ()))
+        ordered.append(element)
+    return ordered
 
 
 def build_structured_document(
@@ -672,6 +998,7 @@ def build_structured_document(
     canonical_segments: Sequence[DocumentSegment],
     heading_records: Sequence[dict[str, Any]],
     furniture_spans: Sequence[dict[str, Any]],
+    page_blocks: dict[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Parse one PDF into a list of DocumentElement entries (the structured intermediate representation).
 
@@ -679,13 +1006,12 @@ def build_structured_document(
     section / subsection / section_path / section_heading_id (section attribution), and
     parent_id (body elements point at their heading element; a table body points at its table caption).
 
+    page_blocks 可复用标题检测时的页面块，确保字符坐标一致并避免重复提取。
+
     Three passes:
       1. type classification + furniture candidate marking + heading alignment;
-      2. a "many short lines / numeric density" block right after a table_caption is upgraded to table body (the body may
-         continue across blocks), and a table header row must stay a table even if it collides with a "repeated across
-         tables" furniture candidate;
-      3. section attribution + parent_id + stable element ID; furniture candidates still not covered by table/heading are
-         finally judged furniture.
+      2. 按页内空间区域关联表题、表体及侧边组名，表格内容优先于页眉和公式弱分类。
+      3. 分配章节和元素身份，再将有明确同页引用的附录浮表纳入对应章节的阅读顺序。
     """
 
     heading_index = _heading_lookup(heading_records)
@@ -705,7 +1031,7 @@ def build_structured_document(
                 # No elements for an empty page (consistent with how canonical_segments is built).
                 continue
             page = pdf[page_index]
-            blocks = parse_page_blocks(page)
+            blocks = page_blocks[page_number] if page_blocks is not None else parse_page_blocks(page)
             page_width = float(page.rect.width) or 1.0
             page_height = float(page.rect.height) or 1.0
             page_furniture = furniture_by_segment.get(segment_index, [])
@@ -716,7 +1042,7 @@ def build_structured_document(
                 if not block["is_text"]:
                     continue
                 text = block["raw_text"]
-                element_type = _classify_block_text(text)
+                element_type = _classify_block_text(text, infer_equations=False)
                 # Furniture check: intersect the exact character span with the page-level furniture
                 # spans. Only a
                 # "candidate" is marked here; the final decision waits until after table-body
@@ -733,6 +1059,8 @@ def build_structured_document(
                 heading = heading_index.get((segment_index, block["char_start"]))
                 if heading is not None and element_type == "paragraph":
                     element_type = "title"
+                if staged and element_type == "paragraph" and _extend_caption(staged[-1], block):
+                    continue
                 staged.append(
                     {
                         "block_index": block["block_index"],
@@ -749,61 +1077,56 @@ def build_structured_document(
                     }
                 )
 
-            # Second pass: upgrade table bodies right after a table_caption (the body may continue
-            # across blocks until a
-            # non-table-body block appears).
-            in_table_body = False
-            for position, item in enumerate(staged):
-                previous = staged[position - 1] if position > 0 else None
-                follows_caption = (
-                    previous is not None and previous["element_type"] == "table_caption"
-                )
-                if in_table_body or follows_caption:
-                    if _is_table_body(item["text"]):
-                        item["element_type"] = "table"
-                        item["on_furniture"] = False
-                        in_table_body = True
-                        continue
-                if item["element_type"] == "table":
-                    in_table_body = False
-                else:
-                    in_table_body = False
+            # 坐标用于区域归属及单元格恢复，不在向量索引中保存副本。
+            by_block = {item["block_index"]: item for item in staged}
+            page_words = page.get_text("words", flags=pymupdf.TEXTFLAGS_BLOCKS)
+            for word in page_words:
+                if word[5] in by_block:
+                    by_block[word[5]].setdefault("table_words", []).append(word)
+            staged = _split_trailing_table_captions(staged)
+            _bind_ruled_tables(page, staged, page_words, document_id, page_number)
+            _bind_table_regions(staged, document_id, page_number)
 
             # Preparation for the third pass: blocks still marked as furniture candidates and not
             # covered by
             # table/heading are finally judged furniture.
             for item in staged:
-                if item["on_furniture"] and item["element_type"] == "paragraph":
-                    item["element_type"] = "furniture"
+                # 表格的缺值符号和重复表头不能提前被判成公式或页眉。
+                if item["element_type"] == "paragraph":
+                    if _looks_like_equation(item["text"]):
+                        item["element_type"] = "equation"
+                    elif item["on_furniture"]:
+                        item["element_type"] = "furniture"
 
             # Third pass: section attribution + parent_id + stable element ID.
+            for item in staged:
+                if item["element_type"] != "table":
+                    item.pop("table_words", None)
             caption_stack: dict[str, str] = {}
             section_element_id: str | None = None
             for item in staged:
-                resolved = resolve_section(heading_records, segment_index, item["char_start"])
-                item["section"] = resolved["section"]
-                item["subsection"] = resolved["subsection"]
-                item["section_path"] = resolved["section_path"]
-                item["section_heading_id"] = _governing_heading_id(
-                    heading_records, segment_index, item["char_start"]
-                )
+                resolved, heading_id = _section_at(heading_records, segment_index, item["char_start"])
+                item.update(resolved)
+                item["section_heading_id"] = heading_id
                 element_id = _element_id(document_id, page_number, item["block_index"])
                 item["element_id"] = element_id
                 item["page"] = page_number
                 item["document_id"] = document_id
                 item["file_name"] = file_name
 
+                if not item["section_path"]:
+                    section_element_id = None  # 明确结束前一节后，前言也不再挂到旧标题元素。
                 if item["element_type"] == "title":
                     section_element_id = element_id
                     item["parent_id"] = None
                 elif item["element_type"] == "table":
-                    item["parent_id"] = caption_stack.get("table")
+                    item.setdefault("parent_id", caption_stack.get("table"))
                 elif item["element_type"] in {"figure_caption", "table_caption"}:
                     item["parent_id"] = section_element_id
                     caption_stack[item["element_type"].split("_")[0]] = element_id
                 else:
                     item["parent_id"] = section_element_id
-                elements.append(item)
+            elements.extend(_place_appendix_tables(staged, heading_records, segment_index))
 
     return {
         "document_id": document_id,
@@ -878,6 +1201,7 @@ def parse_structured_document(document: Document, pdf_path: Path) -> StructuredP
         canonical_segments=canonical_segments,
         heading_records=headings,
         furniture_spans=furniture_spans,
+        page_blocks=page_blocks,
     )
     kept = remove_furniture_elements(structured["elements"])
 
