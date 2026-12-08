@@ -33,5 +33,3 @@ $env:HF_HOME = Join-Path $PWD '.cache\huggingface'
 也可以双击 `start-webui.cmd`。脚本使用项目虚拟环境。若已有本机 Milvus 启动脚本，在 `.env` 设置 `MILVUS_START_SCRIPT`，WebUI 启动时会按需调用它。通过 `--port 7861` 可改用其他端口。
 
 打开 [http://127.0.0.1:7860](http://127.0.0.1:7860)，在「文档库 → 添加 PDF」上传带文字层的文件。发布后即可选文提问。纯扫描件需要先做 OCR。
-
-[检索、入库与会话](docs/retrieval-workflow.md) · [WebUI 布局参考 SuperMew](https://github.com/icey1287/SuperMew)
