@@ -8,6 +8,7 @@
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+/.venv/
 
 # 本机模型、PDF 语料、索引和实验产物。
 .cache/

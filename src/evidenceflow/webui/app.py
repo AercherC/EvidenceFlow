@@ -484,10 +484,20 @@ def main(argv: Sequence[str] | None = None, *, settings: Settings | None = None)
     parser = argparse.ArgumentParser(prog="python -m evidenceflow.webui", description="本地论文证据工作台")
     parser.add_argument("--host", choices=_LOOPBACK, default="127.0.0.1", help="本机回环地址")
     parser.add_argument("--port", type=int, default=7860, help="监听端口，默认 7860")
+    parser.add_argument("--start-local-milvus", action="store_true", help="按配置启动本机 Milvus")
     args = parser.parse_args(argv)
     # BGE-M3 已可使用原版 PyTorch 权重。禁止后台转换下载，避免退出时被下载线程拖住。
     os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "true"
     try:
+        if args.start_local_milvus:
+            from evidenceflow.webui.startup import start_local_milvus
+
+            settings = settings or Settings()
+            try:
+                start_local_milvus(settings)
+            except RuntimeError as exc:
+                print(exc)
+                return 1
         launch(settings, server_name=args.host, server_port=args.port)
     except WebUIDependencyError as exc:
         print(exc)
