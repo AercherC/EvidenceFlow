@@ -378,6 +378,9 @@ class Settings(BaseSettings):
         default="http://localhost:19530", min_length=1,
         description="Milvus 正式存储服务，正文、向量及词项检索共用此连接。",
     )
+    milvus_start_script: Path | None = Field(
+        default=None, description="一键启动可选的本机 PowerShell 脚本，接收 start 参数。",
+    )
     milvus_db_name: str = Field(
         default="default", min_length=1,
         description="Milvus database；隔离实验与正式索引，允许各自保留相同逻辑集合名。",
