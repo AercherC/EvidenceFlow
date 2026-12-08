@@ -26,28 +26,19 @@ copy .env.example .env
 
 打开 `.env`，填写 `LLM_API_KEY`。使用其他服务时，按服务商配置修改 `LLM_BASE_URL`、`LLM_MODEL` 和 `LLM_THINKING`。向量化和重排在本机运行，生成答案会调用你配置的 LLM 服务。
 
-### 2. 准备模型和首批文档
+### 2. 准备检索模型与 Milvus
 
-首次部署时，联网把默认模型下载到项目缓存，再把有文字层的 PDF 放入 `data\source_docs`。
+首次部署时，联网把默认检索模型下载到项目缓存。
 
 ```cmd
 set "HF_HOME=%CD%\.cache\huggingface"
 hf download BAAI/bge-m3 --exclude "onnx/*"
 hf download BAAI/bge-reranker-base config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json sentencepiece.bpe.model
-if not exist data\source_docs mkdir data\source_docs
 ```
 
 入库前先启动可访问的 Milvus Standalone，并在 `.env` 设置 `MILVUS_URI`（默认 `http://localhost:19530`）与 `MILVUS_DB_NAME`（默认 `default`）。
 
-放入 PDF 后，运行命令建立索引。
-
-```cmd
-python -m evidenceflow ingest
-```
-
-新环境可用这个命令建库，再在 WebUI 浏览和提问。界面里的「添加 PDF」需要已启用生命周期管理的正式索引。只用 `ingest` 建库的环境，可以继续在终端用该命令导入文档。
-
-### 3. 启动 WebUI
+### 3. 启动 WebUI，导入第一份 PDF
 
 Milvus 就绪后，从项目根目录启动工作台。
 
@@ -55,9 +46,9 @@ Milvus 就绪后，从项目根目录启动工作台。
 python -m evidenceflow.webui --host 127.0.0.1 --port 7860
 ```
 
-打开 [http://127.0.0.1:7860](http://127.0.0.1:7860)，从文档库选一篇论文，试问「这篇论文解决了什么问题？作者用哪些实验支持结论？」点击引用可回到对应原文。
+打开 [http://127.0.0.1:7860](http://127.0.0.1:7860)，进入「文档库 → 添加 PDF」，选择有文字层的本地文件。首次上传会自动清洗、切块、生成向量并发布索引，后续上传会增量更新。发布后在文档库选中论文，再提问「这篇论文解决了什么问题？作者用哪些实验支持结论？」点击引用可回到对应原文。
 
-WebUI 默认从项目的 `.cache\huggingface` 离线加载检索模型。若页面显示「索引未就绪」，检查 Milvus 服务，并打开 [就绪检查](http://127.0.0.1:7860/readyz)。返回 `ready` 后，在文档库刷新目录即可。
+WebUI 默认从项目的 `.cache\huggingface` 离线加载检索模型。首份文档发布后，[就绪检查](http://127.0.0.1:7860/readyz)可用于确认索引可读。PDF 默认保存于 `data/source_docs`，可用 `SOURCE_DOCS_PATH` 指定目录。纯扫描 PDF 需要先用 OCR 工具生成文字层。
 
 文献改写、续问和索引流程见 [检索、入库与会话](docs/retrieval-workflow.md)。
 
@@ -89,8 +80,6 @@ python -m evidenceflow.webui --host 127.0.0.1 --port 7860
 默认使用 `json_object`。严格协议仍需通过应用的证据校验，服务拒绝请求时会报错。
 该设备布局在三道定点问题上已消除超时，回答完整性仍有缺口；这三题不能证明整体 P95 或全部业务达标。
 
-如果要演示完整的 PDF 到引用链路，可以用独立数据库运行[三篇论文的固定问答示例](docs/local-demo.md)，逐题查看答案、页码、耗时和 Trace。
-
 ## 技术栈
 
 - 文档解析使用 PyMuPDF、混合切块使用 BGE-M3 分词。
@@ -98,4 +87,4 @@ python -m evidenceflow.webui --host 127.0.0.1 --port 7860
 
 需要让多个 API 或 WebUI 进程共享问答并发上限时，安装 `evidenceflow[redis]` 并配置同一 Redis。 [并发协调流程](docs/retrieval-workflow.md#redis-并发协调)
 
-索引生命周期和评测设计见 [项目规格](PROJECT_SPEC.md)。WebUI 的布局参考了 [SuperMew](https://github.com/icey1287/SuperMew)。
+WebUI 的布局参考了 [SuperMew](https://github.com/icey1287/SuperMew)。

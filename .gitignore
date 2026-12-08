@@ -18,20 +18,20 @@
 /work/
 /_cleanup/
 
-# 本地测试和独立评测工具。
-/tests/*
-!/tests/test_harness_regression.py
-!/tests/test_optional_llm_deadline.py
-!/tests/test_real_table_ingress.py
+# 本地测试、评测数据和离线评测工具。
+/tests/
+/evals/
+/src/evidenceflow/eval/
 /scripts/_e2e_io.py
 /scripts/e2e_*.py
+/scripts/grade_answer_contract.py
 /scripts/rebaseline_post_promotion.py
-/evals/**/evidence/tools/*.py
+/scripts/run_local_demo.py
 
 # 本地技术笔记和内部评测复核记录。
 /README.technical.md
-/evals/rag_e2e_v1.[45]/NOTES.md
-/evals/rag_e2e_v1.5/AGENT_ANSWER_REVIEW.md
+/PROJECT_SPEC.md
+/docs/local-demo.md
 *.webui/
 *.write.lock
 tmp/

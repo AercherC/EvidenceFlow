@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -15,6 +13,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field, model_validator
 
 from evidenceflow.domain.chunk import DocumentChunk
+from evidenceflow.knowledge.files import write_text_atomic
 from evidenceflow.knowledge.job import BuildJob, BuildJobStatus, BuildJobStore, BuildJobTracker
 from evidenceflow.knowledge.manifest import KnowledgeBaseManifest
 
@@ -129,8 +128,8 @@ class CollectionValidationReport(BaseModel):
 class StagingBuildCoordinator:
     """Drive one synchronous staging build and write the real stages into the BuildJob."""
 
-    def __init__(self, lifecycle: "IndexLifecycle", job_store: BuildJobStore) -> None:
-        """Inject the lifecycle pointer and the Job persistence backend; creates no background task."""
+    def __init__(self, lifecycle: "IndexLifecycle | None", job_store: BuildJobStore) -> None:
+        """注入任务存储。首份索引没有正式指针，传入 None 并在验证通过后初始化。"""
 
         self.lifecycle = lifecycle
         self.job_store = job_store
@@ -168,7 +167,8 @@ class StagingBuildCoordinator:
             store=self.job_store,
         )
         try:
-            self.lifecycle.prepare_staging(manifest)
+            if self.lifecycle is not None:
+                self.lifecycle.prepare_staging(manifest)
             tracker.advance("SCANNING")
 
             def report_stage(status: BuildJobStatus) -> None:
@@ -382,23 +382,10 @@ def validate_collection(
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically replace the lifecycle JSON, preserving the original active pointer on failure."""
+    """写入正式索引指针，替换失败时保留旧版本。"""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_name, path)
-    except Exception:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    write_text_atomic(path, text)
 
 
 LifecycleFlagWriter = Callable[..., bool | None]

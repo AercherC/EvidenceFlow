@@ -182,6 +182,34 @@ def _repo_relative(path: Path, repo_root: Path | None) -> str:
         return str(path)
 
 
+def run_initial_build(
+    settings: Settings, ports: StagingPorts, *, job_dir: Path, collection_name: str, knowledge_base_id: str,
+) -> bool:
+    """首次导入复用候选构建和结构校验，通过后才创建正式指针；调用方持有更新锁。"""
+    if settings.index_state_path.exists() or collection_name in ports.list_collections():
+        raise StagingBuildRefused("the initial index or its collection already exists")
+    sources = ports.scan_sources()
+    manifest = build_manifest(
+        knowledge_base_id=knowledge_base_id, sources=sources, pipeline=current_pipeline_from_settings(settings),
+        collection_name=collection_name, document_count=len(sources), chunk_count=0, status="STAGING",
+    )
+    jobs = BuildJobStore(job_dir / "staging_build_job.json")
+    coordinator = StagingBuildCoordinator(None, jobs)
+    job, report = coordinator.build(
+        manifest, ports.build, smoke_query_embedding=ports.smoke_embedding(),
+        expected_embedding_dimension=EMBEDDING_DIMENSION,
+    )
+    if job.status != "READY" or report is None or coordinator.measured_manifest is None:
+        return False
+    active = coordinator.measured_manifest.with_index_state(status="ACTIVE")
+    path = job_dir / "manifest.json"
+    save_manifest(path, active)
+    lifecycle = IndexLifecycle(settings.index_state_path, knowledge_base_id, flag_writer=ports.set_collection_lifecycle)
+    lifecycle.initialize_active(active, manifest_path=_repo_relative(path, None))
+    jobs.save(job.transition("ACTIVATED"))
+    return True
+
+
 def run_staging_build(
     settings: Settings,
     ports: StagingPorts,

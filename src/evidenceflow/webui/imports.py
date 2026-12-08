@@ -1,4 +1,4 @@
-"""文档库的 PDF 增量入库任务，写入成功后切换正式快照。"""
+"""文档库的 PDF 首次建库和增量入库，成功后发布正式快照。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from evidenceflow.knowledge.staging import (
     discard_staging_collection,
     index_update,
     make_real_ports,
+    run_initial_build,
     run_staging_build,
 )
 
@@ -56,6 +57,11 @@ class _ImportRecord(BaseModel):
     def source_path(self) -> Path:
         """上传文件按任务隔离，文件名仅用于展示和语料内寻址。"""
         return Path("webui_uploads") / self.id / self.file_name
+
+    @property
+    def initial_collection(self) -> str:
+        """首次建库的集合名绑定上传任务，失败时只清理本任务的集合。"""
+        return f"ef_upload_{self.id}"
 
 
 def _pdf_name(filename: str) -> str:
@@ -100,13 +106,15 @@ class PDFImports:
         self._working: str | None = None
         self._files: tuple[int, int] | None = None
 
-    def _state(self) -> LifecycleState:
-        """候选构建以现有 active 为基线，沿用相同的受治理生命周期。"""
+    def _state(self) -> LifecycleState | None:
+        """区分尚未建库与已存在但不可读取的状态文件。"""
 
         try:
             return LifecycleState.model_validate_json(self.settings.index_state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
-            raise ImportProblem("添加 PDF 需要可读取的已发布索引。请先检查知识库的生命周期配置。") from None
+            raise ImportProblem("无法读取已发布索引的状态，请检查知识库的生命周期配置。") from None
 
     def _record(self) -> _ImportRecord | None:
         try:
@@ -147,16 +155,16 @@ class PDFImports:
             return "发布后由生命周期选择新索引。请移除显式 COLLECTION_NAME 并重启 WebUI。"
         return None
 
-    def _view(self, record: _ImportRecord, state: LifecycleState) -> dict:
+    def _view(self, record: _ImportRecord, state: LifecycleState | None) -> dict:
         """区分构建进度、可恢复的待提交状态和已完成的指针切换。"""
 
         job = self._job(record)
         status, message = record.status, record.message
-        if self._matches(state.active, job) or self._matches(state.previous, job):
+        if state is not None and (self._matches(state.active, job) or self._matches(state.previous, job)):
             status, message = "PUBLISHED", None
         elif self._working != record.id and status not in {"PUBLISHED", "DISCARDED"}:
             ready = (
-                self._matches(state.staging, job) and job.status == "READY"
+                state is not None and self._matches(state.staging, job) and job.status == "READY"
                 and job.chunk_count == state.staging.chunk_count
                 and Path(state.staging.manifest_path).is_file()
             )
@@ -190,7 +198,9 @@ class PDFImports:
         job = self._view(record, state) if record else None
         busy = job is not None and job["status"] not in {"PUBLISHED", "DISCARDED"}
         blocked = self._publication_setting()
-        if state.staging is not None and (record is None or not self._matches(state.staging, self._job(record))):
+        if state is not None and state.staging is not None and (
+            record is None or not self._matches(state.staging, self._job(record))
+        ):
             blocked = _STAGING_OCCUPIED
         return {"job": job, "blocked": blocked, "can_add": not (busy or blocked)}
 
@@ -241,18 +251,22 @@ class PDFImports:
 
     def _build(self, record: _ImportRecord) -> None:
         state = self._state()
-        if state.staging is not None:
-            raise ImportProblem(_STAGING_OCCUPIED)
-        manifest = load_manifest(state.active.manifest_path)
-        if manifest.knowledge_base_id != state.knowledge_base_id or (
-            manifest.index.collection_name, manifest.index.index_signature, manifest.index.document_count
-        ) != (state.active.collection_name, state.active.index_signature, state.active.document_count):
-            raise ImportProblem("当前索引的语料清单与发布版本不匹配。")
-        pipeline = current_pipeline_from_settings(self.settings)
-        if (manifest.pipeline.embedding_model, manifest.pipeline.embedding_version) != (
-            pipeline.embedding_model, pipeline.embedding_version
-        ):
-            raise ImportProblem("向量模型或向量协议已变化，请先构建同一向量空间的完整索引。")
+        active = state.active if state is not None else None
+        previous_sources = ()
+        if state is not None:
+            if state.staging is not None:
+                raise ImportProblem(_STAGING_OCCUPIED)
+            manifest = load_manifest(state.active.manifest_path)
+            if manifest.knowledge_base_id != state.knowledge_base_id or (
+                manifest.index.collection_name, manifest.index.index_signature, manifest.index.document_count
+            ) != (state.active.collection_name, state.active.index_signature, state.active.document_count):
+                raise ImportProblem("当前索引的语料清单与发布版本不匹配。")
+            pipeline = current_pipeline_from_settings(self.settings)
+            if (manifest.pipeline.embedding_model, manifest.pipeline.embedding_version) != (
+                pipeline.embedding_model, pipeline.embedding_version
+            ):
+                raise ImportProblem("向量模型或向量协议已变化，请先构建同一向量空间的完整索引。")
+            previous_sources = manifest.sources
 
         source = self._source(record)
         incoming = source.with_name(".incoming")
@@ -264,7 +278,7 @@ class PDFImports:
                 """记录新 PDF 的处理进度，旧片段的复制不计入文件进度。"""
                 self._files = (completed, total)
 
-            ports = self._ports(self.settings, source_files=[source], on_file=report_file, copy_from=state.active)
+            ports = self._ports(self.settings, source_files=[source], on_file=report_file, copy_from=active)
 
             def scan():
                 """解析上传文件，旧扫描记录直接取自实际复用的正式索引。"""
@@ -273,24 +287,35 @@ class PDFImports:
                     (new,) = ports.scan_sources()
                 except (OSError, ValueError, RuntimeError):
                     raise ImportProblem("PDF 无法读取。请确认文件未加密且包含可提取文本。", 422) from None
-                if any(old.content_hash == new.content_hash for old in manifest.sources):
+                if any(old.content_hash == new.content_hash for old in previous_sources):
                     raise ImportProblem("这份 PDF 已在当前文档库中。")
-                return [*manifest.sources, new]
+                return [*previous_sources, new]
 
-            code, _ = run_staging_build(
-                self.settings, replace(ports, scan_sources=scan), job_dir=self._base / record.id,
-                expected_chunk_ids_from_active=False, activate=False, discard_after_validate=False,
-                # 每个任务已有独立目录，短文件名避免 Windows 临时清单名超过路径长度。
-                expected_active=state.active, manifest_name="manifest.json", activate_after_write=True,
-            )
-            if code:
+            build_ports = replace(ports, scan_sources=scan)
+            job_dir = self._base / record.id
+            if active is None:
+                published = run_initial_build(
+                    self.settings, build_ports, job_dir=job_dir,
+                    collection_name=record.initial_collection, knowledge_base_id=record.id,
+                )
+            else:
+                code, _ = run_staging_build(
+                    self.settings, build_ports, job_dir=job_dir,
+                    expected_chunk_ids_from_active=False, activate=False, discard_after_validate=False,
+                    expected_active=active, manifest_name="manifest.json", activate_after_write=True,
+                )
+                published = code == 0
+            if not published:
                 raise ImportProblem("候选索引构建或结构校验失败。可放弃此次任务后重试。")
             self._update(record, status="PUBLISHED", message=None)
         except Exception:
             # 只有已写完且可恢复的候选保留正式文件名，失败文件不参与后续语料扫描。
             state, job = self._state(), self._job(record)
-            ready = self._matches(state.staging, job) and job.status == "READY"
-            if not (ready or self._matches(state.active, job)):
+            retained = state is not None and (
+                self._matches(state.active, job)
+                or (self._matches(state.staging, job) and job.status == "READY")
+            )
+            if not retained:
                 source.rename(incoming)
             raise
 
@@ -303,7 +328,7 @@ class PDFImports:
             status = self._view(record, state)
             if status["status"] == "PUBLISHED":
                 return status
-            if status["status"] != "READY":
+            if status["status"] != "READY" or state is None:
                 raise ImportProblem("候选索引通过结构校验后才可发布。")
             if problem := self._publication_setting():
                 raise ImportProblem(problem)
@@ -320,7 +345,7 @@ class PDFImports:
                     raise ImportProblem("重新核对候选索引时发现结构校验失败。", 422)
             except Exception as exc:
                 actual = self._state()
-                if not self._matches(actual.active, self._job(record)):
+                if actual is None or not self._matches(actual.active, self._job(record)):
                     hint = str(exc) if isinstance(exc, ImportProblem) else "发布失败，候选索引仍可检查后重试。"
                     self._update(record, status="READY", message=hint)
                     if isinstance(exc, ImportProblem):
@@ -343,19 +368,25 @@ class PDFImports:
             if self._working or status["status"] not in {"FAILED", "READY"}:
                 raise ImportProblem("只能放弃已经停止且尚未发布的任务。")
             source = self._source(record)
-            if source.exists():
+            if state is not None and source.exists():
                 for pointer in (state.active, state.previous):
                     if pointer is not None and any(
                         item.relative_path == record.source_path.as_posix()
                         for item in load_manifest(pointer.manifest_path).sources
                     ):
                         raise ImportProblem("文件正由已发布或可回滚的索引使用，请保留原文件。")
-            if state.staging is not None:
+            if state is not None and state.staging is not None:
                 if not self._matches(state.staging, self._job(record)):
                     raise ImportProblem("当前候选索引来自其他任务，请先处理该候选。")
                 ports = self._ports(self.settings)
                 lifecycle = IndexLifecycle(self.settings.index_state_path, state.knowledge_base_id)
                 discard_staging_collection(lifecycle, ports.delete_collection, ports.list_collections)
+            elif state is None:
+                job = self._job(record)
+                if job is not None and job.target_collection_name == record.initial_collection:
+                    ports = self._ports(self.settings)
+                    if record.initial_collection in ports.list_collections():
+                        ports.delete_collection(record.initial_collection)
             source.unlink(missing_ok=True)
             source.with_name(".incoming").unlink(missing_ok=True)
             if source.parent.is_dir():

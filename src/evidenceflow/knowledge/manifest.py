@@ -6,7 +6,6 @@ import hashlib
 import json
 import posixpath
 import os
-import tempfile
 import unicodedata
 from collections import defaultdict
 from pathlib import Path, PureWindowsPath
@@ -15,6 +14,7 @@ from typing import Annotated, Any, Literal, Sequence
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
 from evidenceflow.domain.document import Document
+from evidenceflow.knowledge.files import write_text_atomic
 
 # Version tokens must be maintained explicitly in code, so a parser/chunker behaviour change is
 # never silently treated as the same index.
@@ -74,11 +74,8 @@ def stable_hash(value: Any) -> str:
 
 
 def save_manifest(path: str | os.PathLike[str], manifest: "KnowledgeBaseManifest") -> None:
-    """Persist the manifest atomically in a stable, auditable JSON format."""
+    """以确定的 JSON 格式原子保存索引清单。"""
 
-    destination = os.fspath(path)
-    parent = os.path.dirname(os.path.abspath(destination))
-    os.makedirs(parent, exist_ok=True)
     # The file format keeps indentation for reviewability, but ordering and field content still
     # match the canonical manifest.
     text = json.dumps(
@@ -88,23 +85,7 @@ def save_manifest(path: str | os.PathLike[str], manifest: "KnowledgeBaseManifest
         indent=2,
         allow_nan=False,
     ) + "\n"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{os.path.basename(destination)}.",
-        suffix=".tmp",
-        dir=parent,
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_name, destination)
-    except Exception:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    write_text_atomic(Path(path), text)
 
 
 def load_manifest(path: str | os.PathLike[str]) -> "KnowledgeBaseManifest":

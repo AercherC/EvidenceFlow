@@ -45,6 +45,7 @@ redis = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["evidenceflow.eval", "evidenceflow.eval.*"]
 
 [tool.setuptools.package-data]
 "evidenceflow.webui" = ["static/*"]
