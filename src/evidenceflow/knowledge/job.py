@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from evidenceflow.knowledge.files import write_text_atomic
 
 BUILD_JOB_STATUSES = (
     "PENDING",
@@ -119,27 +119,9 @@ class BuildJobStore:
         self.path = Path(path)
 
     def save(self, job: BuildJob) -> None:
-        """Replace the target using a temporary file in the same directory, so no half-written state JSON is left behind."""
+        """原子更新后台任务进度，允许页面同时读取完整状态。"""
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = job.model_dump_json(indent=2, exclude_none=False) + "\n"
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-            dir=self.path.parent,
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary_name, self.path)
-        except Exception:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
+        write_text_atomic(self.path, job.model_dump_json(indent=2, exclude_none=False) + "\n")
 
     def load(self) -> BuildJob:
         """Read and validate a persisted BuildJob."""
