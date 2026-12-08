@@ -4,7 +4,7 @@
 
 1. 批量导入或在 WebUI 上传 PDF。PyMuPDF 按物理 PDF 页读出正文和结构。切块时记录章节、页码及邻接位置，并给可识别的原生表保留表头、行列和单元格关系。
 2. BGE-M3 给原文块生成稠密向量。Milvus 一起存储向量、可供 BM25 使用的文本、正文与块身份，例如 `chunk_id`、`document_id`、文件名和原文页码。入库和运行时用相同的身份证据定位原段落。
-3. 生命周期构建把候选写入 `staging`。结构校验检查集合、块及来源身份，显式激活候选还要通过与该候选版本绑定的质量门槛。运行时经 `active` 指针绑定只读快照，`previous` 可用于回退。一次请求的搜索、回读和来源跳转使用同一个快照。 [候选构建](../scripts/build_staging_index.py) · [Milvus 快照](../src/evidenceflow/knowledge/milvus_index.py)
+3. 空文档库的首份 PDF 通过结构校验后创建 `active`。后续上传复用现有片段，验证新快照后发布并将旧版保留为 `previous`。CLI 显式激活候选时还要通过与该版本绑定的质量门槛。一次请求的搜索、回读和来源跳转使用同一个快照。 [候选构建](../scripts/build_staging_index.py) · [Milvus 快照](../src/evidenceflow/knowledge/milvus_index.py)
 
 ## Agent 如何取证和回答
 

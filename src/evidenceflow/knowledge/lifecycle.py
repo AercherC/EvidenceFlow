@@ -129,8 +129,8 @@ class CollectionValidationReport(BaseModel):
 class StagingBuildCoordinator:
     """Drive one synchronous staging build and write the real stages into the BuildJob."""
 
-    def __init__(self, lifecycle: "IndexLifecycle", job_store: BuildJobStore) -> None:
-        """Inject the lifecycle pointer and the Job persistence backend; creates no background task."""
+    def __init__(self, lifecycle: "IndexLifecycle | None", job_store: BuildJobStore) -> None:
+        """注入任务存储。首份索引没有正式指针，传入 None 并在验证通过后初始化。"""
 
         self.lifecycle = lifecycle
         self.job_store = job_store
@@ -168,7 +168,8 @@ class StagingBuildCoordinator:
             store=self.job_store,
         )
         try:
-            self.lifecycle.prepare_staging(manifest)
+            if self.lifecycle is not None:
+                self.lifecycle.prepare_staging(manifest)
             tracker.advance("SCANNING")
 
             def report_stage(status: BuildJobStatus) -> None:
