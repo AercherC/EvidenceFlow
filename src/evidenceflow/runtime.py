@@ -1050,13 +1050,21 @@ def _assemble_adaptive_service(
 ) -> AdaptiveAgentService:
     """共用预算与生成装配；只有显式实验调用启用已评分候选补答。"""
 
-    navigation = None
-    if settings.agent_navigation_policy == "autonomous":
-        from evidenceflow.agent.navigation import AutonomousNavigation
+    from evidenceflow.agent.navigation import AutonomousNavigation
 
+    navigation = discovery_navigation = None
+    if settings.agent_navigation_policy == "autonomous":
         navigation = AutonomousNavigation(
             _load_agent_wiki(settings, tools), request_window_tokens=settings.agent_autonomous_context_window_tokens,
         )
+    elif not (settings.agent_adaptive_targeted_evidence or settings.agent_adaptive_part_review
+              or settings.agent_adaptive_section_read):
+        wiki = _load_agent_wiki(settings, tools)
+        # 默认先固定首搜，普通问答仍可在缺证时选择已有导航工具。
+        if interpret_requests or wiki is not None or getattr(tools, "supports_keyword_search", False):
+            discovery_navigation = AutonomousNavigation(
+                wiki, request_window_tokens=settings.agent_autonomous_context_window_tokens,
+            )
     generator = build_generator(settings, trace_recorder=trace_recorder)
     decision_llm = build_llm_client(settings)
     return AdaptiveAgentService(
@@ -1069,6 +1077,7 @@ def _assemble_adaptive_service(
         part_review=settings.agent_adaptive_part_review,
         section_read=settings.agent_adaptive_section_read,
         navigation=navigation,
+        discovery_navigation=discovery_navigation,
         reuse_scored_clauses=reuse_scored_clauses,
         interpret_requests=interpret_requests,
         **_adaptive_budget_options(settings),
@@ -1077,7 +1086,7 @@ def _assemble_adaptive_service(
 
 def _load_agent_wiki(settings: Settings, tools: EvidenceTools):
     """只加载与当前工具及发布指针一致的 Wiki；缺失或失效时保留原文导航。"""
-    from evidenceflow.knowledge.wiki import WikiNotebook, WikiPayload, WikiSource, WikiUnavailable, wiki_path
+    from evidenceflow.knowledge.wiki import WikiNotebook, WikiPayload, WikiSource, WikiUnavailable, published_wiki_path
 
     if not _lifecycle_governed(settings):
         return None
@@ -1090,10 +1099,13 @@ def _load_agent_wiki(settings: Settings, tools: EvidenceTools):
             or tools.identity.index_signature != expected.index_signature):
         return None
     try:
-        path = wiki_path(settings.wiki_dir, expected.index_signature)
+        path = published_wiki_path(settings.wiki_dir, expected.index_signature, expected.collection_name)
         if not path.is_file():
             return None
-        return WikiNotebook(WikiPayload.model_validate_json(path.read_bytes()), expected, tools)
+        payload = WikiPayload.model_validate_json(path.read_bytes())
+        list_documents = getattr(tools, "list_documents", None)
+        documents = list_documents() if list_documents is not None else ()
+        return WikiNotebook(payload, expected, tools, documents=documents)
     except (OSError, ValidationError, WikiUnavailable) as exc:
         logger.warning("Agent Wiki unavailable: %s", type(exc).__name__)
         return None

@@ -1,4 +1,4 @@
-"""未通过生产替换验收的需求—证据 Agent 候选，仅供离线实验和行为测试。
+"""离线 Agent 候选和首轮评分候选复用，用于历史评测与行为对照。
 
 模型一次输出需求、支持原文和建议动作；程序分别校验支持与动作，保留已经验证的
 部分证据，并让合规的补证动作继续执行。支持判断仍是模型评估，不能把
@@ -25,6 +25,8 @@ from evidenceflow.agent.assessment import (
 )
 from evidenceflow.agent.selection import EvidenceSelection, EvidenceSelector
 from evidenceflow.agent.policy import BudgetExceeded, DeadlineExceeded
+from evidenceflow.agent.tools import EvidenceProvenanceError
+from evidenceflow.citation import CitationValidationError, parse_citations
 from evidenceflow.agent.result import Support, TerminationReason
 from evidenceflow.agent.adaptive import (
     AdaptiveBudget,
@@ -41,14 +43,16 @@ from evidenceflow.agent.adaptive import (
     normalize_search_query,
 )
 from evidenceflow.domain.chunk import DocumentChunk, RerankedRetrievedChunk, RetrievedChunk
-from evidenceflow.domain.context import BuiltContext, ContextEvidence, ContextSupport
+from evidenceflow.domain.context import BuiltContext, ContextEntry, ContextEvidence, ContextSupport
 from evidenceflow.domain.question import plan_question, split_clauses
 from evidenceflow.domain.generation import (
     AnswerStatus,
     GeneratedAnswer,
     LLMMessage,
 )
-from evidenceflow.llm.base import LLMClient, LLMDeadlineExceeded, llm_deadline
+from evidenceflow.generation import GenerationContractError, Generator
+from evidenceflow.llm.base import LLMClient, LLMDeadlineExceeded, LLMError, llm_deadline, remaining_llm_time
+from evidenceflow.llm.optional_deadline import optional_llm_deadline
 from evidenceflow.rag.service import GeneratorProtocol
 from evidenceflow.tracing import TraceRecorder, resolve_recorder, safe_record
 
@@ -877,3 +881,153 @@ class AdaptiveAgentService(ProductionAgentService):
             ),
             LLMMessage(role="user", content=instructions + json.dumps(payload, ensure_ascii=False)),
         ]
+
+
+def _can_revise_part(agent: ProductionAgentService, generated: GeneratedAnswer, part_index: int) -> bool:
+    """只补可独立生成的明确缺项，已有原文但未完成复核的题项不在此处重做。"""
+    return (isinstance(agent.generator, Generator) and agent.generator.uses_independent_parts(agent._state.plan)
+            and generated.status == AnswerStatus.ANSWERED and generated.part_answers is not None
+            and generated.missing_parts == (part_index + 1,) and not generated.unverified_parts
+            and all(text is not None for index, text in enumerate(generated.part_answers) if index != part_index))
+
+def cached_part_followup(
+    agent: ProductionAgentService, query: str, generated: GeneratedAnswer, part_index: int, document_id: str | None,
+) -> GeneratedAnswer | None:
+    """按缺项的分支排名选入新原文；没有可行候选时交还原补搜路径。"""
+    state = agent._state
+    first = state.built_context
+    if (document_id is None or agent._bound_tools is None or first is None
+            or part_index >= len(state.first_scored_clauses) or not _can_revise_part(agent, generated, part_index)
+            or not agent._current_budget().can_generate() or agent._deadline_elapsed()):
+        return None
+    # 仅使用首答未见、实际被该题项评分的同篇块，保留分支原排名与首轮来源。
+    assert isinstance(agent.generator, Generator)
+    seen = set(agent.generator.last_diagnostics["visible_chunk_ids"])
+    alternatives = [
+        hit
+        for hit in state.first_scored_clauses[part_index]
+        if hit.reranker_score is not None and hit.chunk.document_id == document_id and hit.chunk.chunk_id not in seen
+    ]
+    if not alternatives:
+        return None
+    cited_labels = parse_citations(generated.answer_text, first).valid_labels
+    kept = [entry for entry in first.entries if entry.source_label in cited_labels]
+    current = {item.chunk.chunk_id: item for item in agent._evidence(for_context=True)}
+    # 按首答的篇内槽位取块；若该篇无槽，允许在首轮总 Top-K 内使用一个空位。
+    slots = max(1, sum(entry.source_reference.document_id == document_id and entry.source_label not in cited_labels
+                       for entry in first.entries))
+    capacity = min(len(state.hits), len(kept) + slots)
+    extra_slots = capacity - len(kept)
+    if extra_slots <= 0:
+        return None
+    # 首答已主要看过篇内重排靠前的原文。保留首个未见的重排命中，再从整题排序取一个
+    # 同样经过缺项重排的新块，剩余槽位按篇内 Dense 近邻和重排补足，仍受原取证总量限制。
+    by_id = {hit.chunk.chunk_id: hit for hit in alternatives}
+    rerank_head = alternatives[0].chunk.chunk_id
+    original_head = next((key for key in state.first_original_candidate_ids if key in by_id and key != rerank_head), None)
+    dense_alternatives = sorted((hit for hit in alternatives[1:] if hit.candidate_rank is not None),
+                                key=lambda hit: (hit.candidate_rank, hit.rank))
+    prioritized = [rerank_head, *([original_head] if original_head else []),
+                   *(hit.chunk.chunk_id for hit in dense_alternatives), *by_id]
+    selected = list(dict.fromkeys(prioritized))[:extra_slots]
+    candidates = {key: ContextEvidence(chunk=by_id[key].chunk, origin="retrieval", search_index=1,
+                                       retrieval_rank=by_id[key].rank) for key in selected}
+    kept_ids = {entry.chunk_id for entry in kept}
+    local_tail = [current[entry.chunk_id] for entry in first.entries
+                  if entry.source_reference.document_id == document_id and entry.chunk_id not in kept_ids
+                  and entry.chunk_id not in candidates]
+    context = agent.context_builder.build_evidence([
+        *(current[entry.chunk_id] for entry in kept),
+        *candidates.values(),
+        *local_tail[:max(0, extra_slots - len(candidates))],
+    ])
+    retained_parts = agent._retained_part_answers(generated, first, context)
+    reused = tuple(candidates[entry.chunk_id] for entry in context.entries if entry.chunk_id in candidates)
+    if retained_parts is None or not reused:
+        return None
+    try:
+        for item in reused:
+            if agent._deadline_elapsed():
+                return None
+            agent._bound_tools.verify_branch_evidence(item.chunk, document_id)
+    except EvidenceProvenanceError:
+        agent._check_cancelled()
+        safe_record(resolve_recorder(agent.trace_recorder), "agent.generation.followup",
+                    outcome="skipped", source="first_scored_clause", reason="candidate_provenance")
+        return None
+    revision = _revise_missing_part(agent, query, generated, part_index, (context, None, False), retained_parts,
+                                         {item.chunk.chunk_id for item in reused})
+    if revision is not generated:
+        state.reused_branch_evidence = reused
+    return revision
+
+
+def _revise_missing_part(
+    agent: ProductionAgentService, query: str, first: GeneratedAnswer, part_index: int,
+    prepared: tuple[BuiltContext, dict[int, tuple[str, ...]] | None, bool],
+    retained_parts: dict[int, str], new_ids: set[str],
+) -> GeneratedAnswer:
+    """仅提交确实补齐缺项并引用新原文的修订；失败时恢复首答视图并保留调用计费。"""
+    state = agent._state
+    assert isinstance(agent.generator, Generator)
+    original_context = state.built_context
+    original_visible = agent.generator.last_diagnostics["visible_chunk_ids"]
+    recorder = resolve_recorder(agent.trace_recorder)
+    source = "first_scored_clause"
+    if agent._deadline_elapsed():
+        safe_record(recorder, "agent.generation.followup", outcome="skipped", source=source, reason="deadline")
+        return first
+    state.actions.append("answer")
+    try:
+        with optional_llm_deadline(agent._llm_remaining):
+            revised = agent._generate_once(query, prepared, retained_parts=retained_parts,
+                                          reserve_revision_review=True)
+        if agent._deadline_elapsed():
+            reason = "deadline"
+        elif (revised.status != AnswerStatus.ANSWERED or revised.missing_parts != ()
+              or revised.unverified_parts or not revised.part_answers):
+            reason = "no_improvement"
+        else:
+            context = prepared[0]
+            text = revised.part_answers[part_index]
+            citations = parse_citations(text, context) if text else None
+            labels = {entry.source_label for entry in context.entries if entry.chunk_id in new_ids}
+            if (citations and not citations.invalid_labels and labels.intersection(citations.valid_labels)
+                    and all(revised.part_answers[i] == old for i, old in retained_parts.items())):
+                cited = [entry for entry in context.entries if entry.source_label in citations.valid_labels]
+                reason = _check_revision_support(agent, query, part_index, text, cited)
+                if reason is None:
+                    safe_record(recorder, "agent.generation.followup", outcome="applied", source=source,
+                                part_index=part_index, new_chunk_ids=sorted(new_ids))
+                    return revised
+            else:
+                reason = "no_improvement"
+    except (DeadlineExceeded, LLMDeadlineExceeded):
+        reason = "deadline"
+    except BudgetExceeded:
+        reason = "llm_budget"
+    except (GenerationContractError, CitationValidationError, LLMError):
+        reason = "generation_failed"
+    agent._check_cancelled()
+    state.built_context, state.restored_generation_ids = original_context, original_visible
+    safe_record(recorder, "agent.generation.followup", outcome="restored", source=source,
+                part_index=part_index, reason=reason)
+    return first
+
+def _check_revision_support(agent: ProductionAgentService, query: str, part_index: int, text: str, cited: list[ContextEntry]) -> str | None:
+    """仅对可提交的缺项加一次语义复核，计入原请求总调用数与剩余时间。"""
+    assert isinstance(agent.generator, Generator)
+    budget = agent._current_budget()
+    if not budget.has_llm_slots():
+        return "verification_budget"
+    with optional_llm_deadline(agent._llm_remaining):
+        remaining_llm_time()
+        # 只有实际发出语义复核才扣模型预算，来源冲突可直接拒绝。
+        plan = agent._state.plan
+        accepted = agent.generator.review_part_revision(
+            query, plan.parts[part_index], text, cited, source_identity=plan.source_identity_for_part(part_index),
+            before_llm_call=lambda: agent._charge(llm_calls=budget.llm_calls + 1),
+        )
+    if agent._deadline_elapsed():
+        return "deadline"
+    return None if accepted else "semantic_unsupported"

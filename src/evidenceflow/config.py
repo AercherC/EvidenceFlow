@@ -7,6 +7,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-base"
+# 工作台默认按 128 Ki token 的规划窗口组织对话，可按实际模型端点覆盖。
+DEFAULT_WEBUI_INTENT_CONTEXT_WINDOW_TOKENS = 131_072
 
 # Legal Chunk strategy values (§9.3) and the list of fixed-identity Collections (§9.4
 # identity-isolation guard).
@@ -277,6 +279,11 @@ class Settings(BaseSettings):
         ge=1024,
         description="已知时填写自主决策端点的有效上下文窗口。完整文本采用 BGE 代理计数，未配置时保持原展示方式。",
     )
+    webui_intent_context_window_tokens: int = Field(
+        default=DEFAULT_WEBUI_INTENT_CONTEXT_WINDOW_TOKENS,
+        ge=2048,
+        description="工作台意图规划的有效上下文窗口，包括历史、本轮问题、系统提示和输出余量。",
+    )
     agent_adaptive_llm_calls_max: int | None = Field(
         default=None,
         ge=3,
@@ -398,6 +405,9 @@ class Settings(BaseSettings):
     wiki_dir: Path = Field(
         default=Path("data/wiki"),
         description="派生知识导航目录，按原文 index_signature 保存 JSON；缺失不影响问答。",
+    )
+    wiki_auto_update: bool = Field(
+        default=True, description="发布新索引后用已配置的 LLM 整理新增资料，设置为 false 可关闭。",
     )
     index_state_path: Path = Field(
         default=Path("artifacts/phase15a/index_state.json"),

@@ -158,10 +158,15 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings()
     try:
         with index_update(settings.index_state_path):
-            return _run(args, settings)
+            code = _run(args, settings)
     except StagingBuildRefused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
+    if code == 0 and (args.activate or args.activate_staging):
+        from evidenceflow.knowledge.wiki_update import refresh_after_publication
+
+        refresh_after_publication(settings)
+    return code
 
 
 def _run(args: argparse.Namespace, settings: Settings) -> int:

@@ -28,6 +28,7 @@ from evidenceflow.knowledge.staging import (
     run_initial_build,
     run_staging_build,
 )
+from evidenceflow.knowledge.wiki_update import refresh_after_publication
 
 logger = logging.getLogger(__name__)
 
@@ -245,9 +246,15 @@ class PDFImports:
             logger.warning("PDF staging build failed (%s)", type(exc).__name__)
             hint = str(exc) if isinstance(exc, ImportProblem) else "构建失败。请检查本地文件和模型，放弃本次任务后可重试。"
             self._update(record, status="FAILED", message=hint)
+            return
         finally:
             self._files = None
             self._working = None
+        self.refresh_wiki()
+
+    def refresh_wiki(self) -> None:
+        """恢复发布由 WebUI 在响应发出后调用，避免阻塞上传请求。"""
+        refresh_after_publication(self.settings)
 
     def _build(self, record: _ImportRecord) -> None:
         state = self._state()

@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer
 
 from evidenceflow.agent.adaptive import AdaptiveActionError, AdaptiveAgentAnswer, AdaptiveAgentService
+from evidenceflow.agent.navigation import NavigationResultError
 from evidenceflow.agent.policy import DeadlineExceeded
 from evidenceflow.agent.result import TerminationReason
 from evidenceflow.citation import CitationValidationError
@@ -19,7 +20,7 @@ from evidenceflow.concurrency import AskExecutor, AskRejected
 from evidenceflow.config import Settings
 from evidenceflow.domain.answer import SourceReference
 from evidenceflow.domain.evidence import EvidenceIndexIdentity
-from evidenceflow.domain.generation import AnswerStatus
+from evidenceflow.domain.generation import AnswerStatus, ClarificationOption
 from evidenceflow.generation import GenerationContractError
 from evidenceflow.knowledge import ActiveCollectionError
 from evidenceflow.llm import LLMRequestError
@@ -45,6 +46,7 @@ class CitedAnswer(BaseModel):
     query: str
     status: AnswerStatus
     clarification_required: bool = Field(default=False, description="需用户澄清对象，兼容原有回答状态。")
+    clarification_options: tuple[ClarificationOption, ...] = ()
     answer: str
     missing_parts: tuple[int, ...] | None = Field(
         default=None, description="缺证的题号从 1 开始。null 表示未逐项检查。",
@@ -58,6 +60,8 @@ class CitedAnswer(BaseModel):
         payload = handler(self)
         if not self.clarification_required:
             payload.pop("clarification_required", None)
+        if not self.clarification_options:
+            payload.pop("clarification_options", None)
         if not self.unverified_parts:
             payload.pop("unverified_parts", None)
         return payload
@@ -200,6 +204,8 @@ def create_app(
             raise HTTPException(status_code=503, detail="milvus_unavailable") from None
         except DeadlineExceeded:
             raise HTTPException(status_code=504, detail="agent_deadline_exceeded") from None
+        except NavigationResultError:
+            raise HTTPException(status_code=500, detail="tool_result_invalid") from None
         except LLMRequestError:
             raise HTTPException(status_code=502, detail="model_request_failed") from None
         except (AdaptiveActionError, GenerationContractError, CitationValidationError):

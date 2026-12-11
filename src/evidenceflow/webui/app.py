@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
@@ -22,8 +23,9 @@ from evidenceflow.domain.chunk import DocumentChunk
 from evidenceflow.domain.trace import TraceEvent
 from evidenceflow.knowledge.staging import StagingBuildRefused
 from evidenceflow.retrieval.evidence_navigation import UnknownChunkError
+from evidenceflow.webui.history import ConversationHistory
 from evidenceflow.webui.imports import ImportProblem, PDFImports, PDF_LIMIT
-from evidenceflow.webui.memory import ConversationMemory
+from evidenceflow.webui.memory import ConversationDocuments, ConversationMemory, RememberedTurn, ReplyLanguage
 from evidenceflow.webui.preferences import AgentPreferences, ModelPreferences, model_catalog
 from evidenceflow.webui.service import (
     RuntimeServices,
@@ -33,6 +35,7 @@ from evidenceflow.webui.service import (
     ask_question,
     describe_error,
     evidence_actions,
+    model_usage,
     progress_steps,
     render_evidence,
     render_trace,
@@ -51,6 +54,7 @@ class _Question(BaseModel):
     document_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
     thread_id: UUID | None = None
     turn_id: UUID | None = None
+    clarification_turn_id: UUID | None = None
     settings: AgentPreferences | None = None
     force_search: bool = False
     model_options: ModelPreferences | None = None
@@ -64,6 +68,18 @@ class _Citation(BaseModel):
     context: bool = False
 
 
+class _ContextDraft(BaseModel):
+    """输入框草稿只参与上下文估算，等用户发送后才进入会话。"""
+
+    draft: str = ""
+
+
+class _ConversationTitle(BaseModel):
+    """会话标题不参与提示词，在各端口的历史栏中共用。"""
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
 @dataclass
 class _Run:
     """任务和事件流各有生命周期，退出页面不会发送取消信号。"""
@@ -75,6 +91,7 @@ class _Run:
     events: list[TraceEvent] = field(default_factory=list)
     preview: str = ""
     result: WebUIResult | None = None
+    saved: bool = False
 
 
 def _passage(chunk: DocumentChunk) -> dict[str, Any]:
@@ -95,8 +112,8 @@ def _sse(name: str, data: object) -> str:
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _answer_payload(result: WebUIResult) -> dict[str, Any]:
-    """仅提交已通过引用校验的最终答案和公开运行明细。"""
+def _answer_payload(result: WebUIResult, *, saved: bool = False) -> dict[str, Any]:
+    """返回公开运行明细。已保存的答文由浏览器从服务端恢复。"""
 
     answer = result.answer
     status = "cancelled" if result.cancelled else "failed"
@@ -107,6 +124,8 @@ def _answer_payload(result: WebUIResult) -> dict[str, Any]:
     return {
         "status": status,
         "clarification_required": answer.clarification_required if answer is not None else False,
+        **({"clarification_options": [option.model_dump() for option in answer.clarification_options]}
+           if answer is not None and answer.clarification_options else {}),
         "missing_parts": answer.missing_parts if answer is not None else None,
         **({"unverified_parts": answer.unverified_parts} if answer is not None and answer.unverified_parts else {}),
         "answer": answer.answer if answer is not None else "",
@@ -116,11 +135,14 @@ def _answer_payload(result: WebUIResult) -> dict[str, Any]:
         "steps": [asdict(step) for step in progress_steps(result.events, status=result.trace_status)],
         "evidence_actions": evidence_actions(result.events, status=result.trace_status),
         "settings": dict(result.limits),
+        "model_usage": model_usage(result.events),
         "trace": f"### 证据去向\n\n{evidence}\n\n{trace}" if evidence else trace,
         "searches": sum(event.name == "agent.search.completed" for event in result.events),
         "elapsed_ms": result.elapsed_ms,
         "termination_reason": result.agent.termination_reason if result.agent else None,
+        **({"saved": True} if saved else {}),
         **({"model_options": result.model_selection} if result.model_selection else {}),
+        **({"context_compaction": result.context_compaction} if result.context_compaction else {}),
     }
 
 
@@ -159,7 +181,11 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
     # 给刚断线的页面保留少量终态；成功会话仍沿用已有的 SQLite 检查点。
     finished: dict[str, _Run] = {}
     pdf_imports = imports if imports is not None else PDFImports(services.settings)
-    memory = ConversationMemory(services.settings.index_state_path.resolve().with_suffix(".webui") / "conversations.sqlite3")
+    memory = ConversationMemory(
+        services.settings.index_state_path.resolve().with_suffix(".webui") / "conversations.sqlite3",
+        context_window=services.settings.webui_intent_context_window_tokens,
+    )
+    history = ConversationHistory(memory.path, memory.recover_history)
 
     def conversation_busy(thread_id: UUID) -> bool:
         """同一会话只保留一轮排队或执行中的请求，保证检查点按顺序读写。"""
@@ -189,6 +215,11 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
     @app.exception_handler(AskRejected)
     async def ask_rejected(request: Request, exc: AskRejected) -> JSONResponse:
         return JSONResponse({"detail": exc.reason}, status_code=503)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def conversation_storage_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+        """历史读取或落盘失败时向工作台返回安全的错误提示。"""
+        return JSONResponse({"detail": describe_error(exc)}, status_code=503)
 
     @app.exception_handler(StagingBuildRefused)
     async def staging_refusal(request: Request, exc: StagingBuildRefused) -> JSONResponse:
@@ -254,14 +285,50 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
         """返回输入框可选模型及它们支持的思考档位。"""
         return model_catalog(services.settings)
 
+    @app.get("/api/conversations")
+    def list_conversations(response: Response) -> list[dict[str, Any]]:
+        """从当前工作区的 SQLite 加载历史栏，与监听端口无关。"""
+        response.headers["Cache-Control"] = "no-store"
+        return history.list_threads()
+
+    @app.get("/api/conversations/{thread_id}")
+    def conversation_turns(thread_id: UUID, response: Response) -> list[dict[str, Any]]:
+        """按会话读取已保存的答文、引文及公开运行过程。"""
+        response.headers["Cache-Control"] = "no-store"
+        return history.turns(str(thread_id))
+
+    @app.patch("/api/conversations/{thread_id}", status_code=204, response_model=None,
+               dependencies=[Depends(workspace_write)])
+    def rename_conversation(thread_id: UUID, body: _ConversationTitle) -> Any:
+        """更新显示标题，保留会话与原始问答的身份。"""
+        history.rename(str(thread_id), body.title)
+        return Response(status_code=204)
+
     @app.delete("/api/conversations/{thread_id}", status_code=204, response_model=None,
                 dependencies=[Depends(workspace_write)])
     async def delete_conversation(thread_id: UUID) -> Any:
-        """清理会话证据时避免与该会话的排队或在途写入冲突。"""
+        """删除整个会话及其可重连的运行结果，拒绝删除仍在写入的会话。"""
         if conversation_busy(thread_id):
             raise HTTPException(status_code=409, detail="请在当前问答完成后删除对话。")
-        memory.delete(str(thread_id))
+        history.delete(str(thread_id))
+        for run_id, run in tuple(finished.items()):
+            if run.thread_id == thread_id:
+                del finished[run_id]
         return Response(status_code=204)
+
+    @app.post("/api/conversations/{thread_id}/compact", dependencies=[Depends(workspace_write)])
+    async def compact_conversation(thread_id: UUID) -> dict[str, int | bool]:
+        """在问答空闲时压缩该会话的规划历史，使用相同 SQLite 检查点。"""
+        if conversation_busy(thread_id):
+            raise HTTPException(status_code=409, detail="请在当前问答完成后压缩对话。")
+        return memory.compact(str(thread_id))
+
+    @app.post("/api/conversations/{thread_id}/context")
+    def conversation_context(thread_id: UUID, body: _ContextDraft) -> dict[str, int]:
+        """返回当前会话的规划输入分项，读取状态时不装配检索或生成模型。"""
+        return memory.context_usage(str(thread_id), body.draft) | {
+            "evidence_budget_tokens": services.settings.max_context_tokens,
+        }
 
     @app.get("/api/imports/current")
     def current_import() -> dict[str, Any]:
@@ -280,10 +347,12 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
         return job
 
     @app.post("/api/imports/{job_id}/publish", dependencies=[Depends(workspace_write)])
-    def publish_pdf(job_id: str) -> dict[str, Any]:
+    def publish_pdf(job_id: str, background_tasks: BackgroundTasks) -> dict[str, Any]:
         """恢复本地工作台一项写入已完成的入库任务。"""
 
-        return pdf_imports.publish(job_id)
+        job = pdf_imports.publish(job_id)
+        background_tasks.add_task(pdf_imports.refresh_wiki)
+        return job
 
     @app.delete("/api/imports/{job_id}", dependencies=[Depends(workspace_write)])
     def discard_import(job_id: str) -> dict[str, Any]:
@@ -321,6 +390,8 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
 
         if body.thread_id is not None and conversation_busy(body.thread_id):
             raise HTTPException(status_code=409, detail="此对话已有问答在排队或运行，请等待结束后重试。")
+        if body.clarification_turn_id is not None and body.thread_id is None:
+            raise HTTPException(status_code=422, detail="回答澄清时需要提供原会话。")
         try:
             model_options = body.model_options.resolve(services.settings) if body.model_options else None
         except ValueError as exc:
@@ -345,18 +416,37 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
             loop.call_soon_threadsafe(update_preview, text)
 
         def work() -> WebUIResult:
-            def execute(recent) -> WebUIResult:
-                """在同一个 SSE 运行内执行问答及可选的会话恢复。"""
+            clarification_context = ""
+
+            def execute(recent: list[RememberedTurn], documents: ConversationDocuments | None = None,
+                        history: str = "", reply_language: ReplyLanguage | None = None) -> WebUIResult:
+                """在同一个 SSE 运行中恢复会话范围和可复用的已核验答案。"""
                 return ask_question(
                     services, body.query, on_event=on_event, on_preview=on_preview,
                     cancelled=run.stop.is_set, document_id=body.document_id,
-                    recent=recent, preferences=body.settings, force_search=body.force_search,
-                    model_options=model_options,
+                    recent=recent, conversation_documents=documents, planning_history=history,
+                    clarification_context=clarification_context,
+                    preferences=body.settings, force_search=body.force_search,
+                    model_options=model_options, reply_language=reply_language,
                 )
 
             if body.thread_id is None:
-                return execute(())
-            return memory.run(str(body.thread_id), str(body.turn_id or run.id), execute)
+                return execute([])
+            thread_id, turn_id = str(body.thread_id), str(body.turn_id or UUID(hex=run.id))
+            # 升级旧记录和提交回放均在工作线程完成，SSE 终态表示两份状态已经落盘。
+            history.prepare()
+            if body.clarification_turn_id is not None:
+                pending_question = history.pending_clarification(thread_id, str(body.clarification_turn_id), turn_id)
+                if pending_question is None:
+                    return WebUIResult(question=body.query, trace_status="failed",
+                                       error="这条澄清问题已不在当前等待状态。请在输入框继续提问。")
+                original, prompt = pending_question
+                # 回合编号由服务端验证。即使原问题被上下文压缩，也能按这次澄清恢复任务。
+                clarification_context = f"原问题：{original}\n助手的澄清问题：{prompt['answer']}"
+            result = memory.run(thread_id, turn_id, execute, query=body.query)
+            history.save(thread_id, turn_id, body.query, body.document_id, _answer_payload(result, saved=True))
+            run.saved = True
+            return result
 
         def finish(task: asyncio.Future[WebUIResult]) -> None:
             del runs[run.id]
@@ -417,7 +507,7 @@ def build_app(services: RuntimeServices, *, imports: PDFImports | None = None) -
                         last_actions = actions
                         yield _sse("evidence", actions)
                 if run.result is not None:
-                    yield _sse("result", _answer_payload(run.result))
+                    yield _sse("result", _answer_payload(run.result, saved=run.saved))
                     return
                 preview = run.preview
                 if preview != last_preview:

@@ -1,7 +1,9 @@
 /* 聊天工作台的会话状态、请求生命周期和证据联动。 */
 import { createAnswerPlayback } from "./answer-playback.js";
+import { initContextMeter, renderModelUsage } from "./context-meter.js?v=tool-usage-row";
 import { initLibrary } from "./library.js";
 import { BUDGET_LABELS, budgetValue, initAgentSettings, workbenchPreferences } from "./settings.js";
+import { initSlashCommands } from "./slash-commands.js";
 import {
   action, askStream, byId, duration, element, emptyState, formatCount, icon,
   json, pageRange, passageCard, postJSON, renderMarkdown, request,
@@ -19,6 +21,10 @@ const threadDate = new Intl.DateTimeFormat("zh-CN", { month: "short", day: "nume
 
 let threads = readHistory();
 let thread = threads.find((item) => item.id === lastOpened()) ?? threads[0] ?? newThread();
+const savedThreads = new Map();
+const loadedHistory = new WeakSet();
+const loadingHistory = new WeakSet();
+let historyRequest = 0;
 let view = "chat";
 let evidenceTab = "citations";
 let evidenceOpen = true;
@@ -28,6 +34,14 @@ let modelCatalog = null;
 let citation = null;
 let dialogAction = null;
 let toastTimer;
+const contextMeter = initContextMeter();
+const slashMenu = initSlashCommands(question, byId("slash-commands"), [
+  { name: "compact", description: "压缩当前对话的模型上下文", run: compactCurrentThread },
+  { name: "new", description: "新建对话", run: () => openCommandView("new-chat") },
+  { name: "search", description: "跳过证据复用，重新检索本轮问题", argument: true, run: searchCommand },
+  { name: "library", description: "打开论文库", run: () => openCommandView("nav-library") },
+  { name: "settings", description: "打开 Agent 设置", run: () => openCommandView("nav-settings") },
+], toast);
 // 答文预览只在当前页面内保存，刷新时从运行中的 SSE 任务重新取得。
 const answerPreviews = new WeakMap();
 
@@ -92,17 +106,101 @@ function lastOpened() {
 }
 
 function persist(item) {
-  // 每条会话独立存储，刷新可恢复；原文总是按索引版本从服务端重新读取。
+  // 已落盘答文只从服务端读取，避免各端口产生独立的聊天副本。
   try {
-    const { draft, draftScope, ...data } = item;
-    localStorage.setItem(THREAD_KEY + item.id, JSON.stringify(data));
+    const { draft, draftScope, turns, ...data } = item;
+    localStorage.setItem(THREAD_KEY + item.id, JSON.stringify({ ...data, turns: turns.filter((turn) => !turn.saved) }));
   } catch {
     toast("浏览器无法保存对话，最近更改仅保留在当前页。");
   }
 }
 
 function titleOf(item) {
-  return item.title || item.turns[0]?.query.replace(/\s+/g, " ").slice(0, 70) || "新对话";
+  const first = item.turns[0]?.query ?? savedThreads.get(item.id)?.queries[0];
+  return item.title || first?.replace(/\s+/g, " ").slice(0, 70) || "新对话";
+}
+
+function forgetThread(id) {
+  savedThreads.delete(id);
+  threads = threads.filter((item) => item.id !== id);
+  try {
+    localStorage.removeItem(THREAD_KEY + id);
+    if (lastOpened() === id) sessionStorage.removeItem(ACTIVE_KEY);
+  } catch {
+    // 浏览器禁用存储时，页面内的会话仍能立即清除。
+  }
+}
+
+async function loadHistory() {
+  const initial = thread;
+  const requestId = ++historyRequest;
+  try {
+    const summaries = await json("/api/conversations");
+    if (requestId !== historyRequest) return;
+    savedThreads.clear();
+    for (const summary of summaries) savedThreads.set(summary.id, summary);
+    // 服务端为会话历史的事实来源。兼容升级前只在浏览器标记成功的会话。
+    const removed = threads.filter((item) => item !== running?.thread && !savedThreads.has(item.id) &&
+      (item.serverSaved || item.turns.some((turn) => ["answered", "insufficient_context"].includes(turn.result?.status))));
+    for (const item of removed) forgetThread(item.id);
+    const local = new Map(threads.map((item) => [item.id, item]));
+    for (const summary of summaries) {
+      const item = local.get(summary.id);
+      if (item) {
+        item.serverSaved = true;
+        item.title = summary.title || item.title;
+        item.updated = Math.max(item.updated, summary.updated);
+      } else {
+        threads.push({ id: summary.id, title: summary.title, updated: summary.updated,
+          turns: [], draft: "", serverSaved: true });
+      }
+    }
+    threads.sort((a, b) => b.updated - a.updated);
+    showHistory();
+    if (removed.includes(thread)) {
+      openThread(threads[0] ?? newThread());
+    } else if (thread === initial && !threads.includes(thread) && !question.value && view === "chat" && threads[0]) {
+      openThread(threads[0]);
+    } else {
+      await loadSavedTurns(thread);
+    }
+  } catch (error) {
+    toast(error.message || "无法加载服务端会话历史。");
+  }
+}
+
+async function loadSavedTurns(item) {
+  if (!savedThreads.has(item.id) || loadedHistory.has(item) || loadingHistory.has(item) || running?.thread === item) return;
+  loadingHistory.add(item);
+  if (thread === item) showComposer();
+  try {
+    const archived = await json(`/api/conversations/${item.id}`);
+    if (!threads.includes(item)) return;
+    if (!archived.length) {
+      // 会话在列表加载后被另一端删除时，不能用旧浏览器缓存重新显示它。
+      forgetThread(item.id);
+      if (thread === item) openThread(threads[0] ?? newThread());
+      else showHistory();
+      return;
+    }
+    // 保留原端口已有的界面状态与未落盘轮次，服务端终态覆盖过期的本地运行结果。
+    const local = new Map(item.turns.map((turn) => [turn.id, turn]));
+    const merged = new Map(archived.map((turn) => [turn.id, { ...local.get(turn.id), ...turn, saved: true }]));
+    for (const [id, turn] of local) {
+      if (!merged.has(id)) merged.set(id, turn);
+    }
+    item.turns = [...merged.values()];
+    loadedHistory.add(item);
+    persist(item);
+  } catch (error) {
+    toast(error.message || "无法加载该会话的问答记录。");
+  } finally {
+    loadingHistory.delete(item);
+    if (thread === item) {
+      showChat({ toEnd: true });
+      showEvidence();
+    }
+  }
 }
 
 function toast(message) {
@@ -116,7 +214,9 @@ function showHistory() {
   const term = byId("thread-search").value.trim().toLowerCase();
   const history = byId("history-list");
   const matching = threads.filter((item) => {
-    return [titleOf(item), ...item.turns.map((turn) => turn.query)].some((text) => text.toLowerCase().includes(term));
+    const queries = savedThreads.get(item.id)?.queries ?? [];
+    return [titleOf(item), ...queries, ...item.turns.map((turn) => turn.query)]
+      .some((text) => text.toLowerCase().includes(term));
   });
   history.replaceChildren();
   if (!matching.length) {
@@ -129,8 +229,12 @@ function showHistory() {
     button.append(label);
     button.title = titleOf(item);
     if (item === thread) button.setAttribute("aria-current", "true");
-    const row = element("li");
-    row.append(button);
+    const row = element("li", "thread-row");
+    const remove = action("", "trash", "icon-button thread-delete", () => threadDialog("delete", item));
+    remove.title = "删除对话";
+    remove.setAttribute("aria-label", "删除对话 · " + titleOf(item));
+    remove.disabled = running?.thread === item;
+    row.append(button, remove);
     history.append(row);
   }
 }
@@ -200,6 +304,7 @@ function openThread(item) {
   showView("chat");
   showHistory();
   showChat({ toEnd: true });
+  void loadSavedTurns(item);
 }
 
 function currentEvidence() {
@@ -277,11 +382,66 @@ function renderRunPanel(turn) {
   status.setAttribute("role", "status");
   summary.append(element("strong", "", "检索过程"), status);
   panel.append(summary, element("div", "run-progress-steps"));
+  if (turn.result?.model_usage) {
+    const usage = element("section", "run-model-usage");
+    usage.append(element("h3", "", "本轮模型用量"), renderModelUsage(turn.result.model_usage));
+    panel.append(usage);
+  }
   if (!turn.result || turn.result.trace || turn.result.settings) {
     panel.append(action("查看取证明细", "route", "quiet-button", () => selectEvidence(turn, "trace")));
   }
   updateRunPanel(panel, turn);
   return panel;
+}
+
+function renderCompaction(report, mode) {
+  // 压缩记录是会话状态提示，不进入问答正文或检索证据。
+  const before = formatCount.format(report.tokens_before);
+  const after = formatCount.format(report.tokens_after);
+  return element("p", "context-compaction-notice", `${mode}压缩上下文 · 历史约 ${before} → ${after} tokens`);
+}
+
+function renderClarification(turn) {
+  // 单选和自由填写共用一次提交。选完后把回答送回原会话。
+  const form = element("form", "clarification-card");
+  form.setAttribute("aria-label", "回答澄清问题");
+  const choices = element("fieldset", "clarification-options");
+  choices.setAttribute("aria-label", "可选答案");
+  const custom = element("input", "clarification-custom");
+  custom.placeholder = turn.result.clarification_options?.length ? "或填写其他答案" : "填写你的回答";
+  custom.setAttribute("aria-label", custom.placeholder);
+  const confirm = element("button", "button primary", "确认并继续");
+  confirm.type = "submit";
+  confirm.disabled = true;
+  const radios = [];
+  for (const option of turn.result.clarification_options ?? []) {
+    const label = element("label", "clarification-option");
+    const radio = element("input");
+    radio.type = "radio";
+    radio.name = "choice";
+    radio.value = option.label;
+    const text = element("span", "", option.label);
+    if (option.description) text.append(element("small", "", option.description));
+    label.append(radio, text);
+    choices.append(label);
+    radios.push(radio);
+  }
+  if (radios.length) form.append(choices);
+  form.append(custom, confirm);
+  const answer = () => custom.value.trim() || radios.find((radio) => radio.checked)?.value;
+  choices.addEventListener("change", () => {
+    custom.value = "";
+    confirm.disabled = !answer();
+  });
+  custom.addEventListener("input", () => {
+    if (custom.value.trim()) radios.forEach((radio) => { radio.checked = false; });
+    confirm.disabled = !answer();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (answer()) submit(answer(), undefined, turn.id);
+  });
+  return form;
 }
 
 function renderTurn(turn) {
@@ -319,6 +479,9 @@ function renderTurn(turn) {
   const actions = element("div", "message-actions");
   if (result?.answer) {
     body.append(renderMarkdown(result.answer, result.sources, (source) => selectEvidence(turn, "citations", source)));
+    if (result.clarification_required && turn === thread.turns.at(-1) && !running) {
+      body.append(renderClarification(turn));
+    }
     actions.append(action("复制回答", "copy", "quiet-button", () => copyText(result.answer)));
     if (result.sources.length) {
       actions.append(action("查看 " + result.sources.length + " 条引文", "file", "quiet-button", () => selectEvidence(turn, "citations")));
@@ -338,7 +501,9 @@ function renderTurn(turn) {
   }
   if (actions.childElementCount) body.append(actions);
   reply.append(avatar, body);
+  if (result?.context_compaction) message.append(renderCompaction(result.context_compaction, "自动"));
   message.append(prompt, reply);
+  if (turn.manualCompaction) message.append(renderCompaction(turn.manualCompaction, "手动"));
   return message;
 }
 
@@ -354,16 +519,22 @@ function showComposer() {
   question.readOnly = Boolean(queued);
   clearScope.disabled = Boolean(queued);
   byId("send-label").textContent = here ? "排队发送" : "发送";
-  byId("send-question").disabled = Boolean(queued || (running && (!here || running.stopping))) || !question.value.trim();
+  const restoring = loadingHistory.has(thread);
+  byId("send-question").disabled = restoring ||
+    Boolean(queued || (running && (!here || running.stopping))) || !question.value.trim();
   byId("stop-question").hidden = !here;
   byId("stop-question").disabled = !here || !running.id || running.stopping;
   byId("stop-label").textContent = here && running.stopping ? "正在停止…" : "停止";
   const status = byId("composer-status");
-  status.textContent = queued ? "续问已排队，本轮结束后发送" : running && !here ? "另一对话正在检索" : "";
+  status.textContent = restoring ? "正在读取会话记录" : queued ? "续问已排队，本轮结束后发送" :
+    running && !here ? "另一对话正在检索" : "";
   status.hidden = !status.textContent;
   byId("force-search").disabled = Boolean(queued || (running && !here));
   byId("fresh-search-control").hidden = thread.settings?.reuse_evidence === false;
   byId("delete-thread").disabled = here;
+  slashMenu.sync();
+  contextMeter.update(thread.id, question.value);
+  contextMeter.setLastResult(thread.turns.findLast((turn) => turn.result)?.result);
 }
 
 function showComposerModel(queued) {
@@ -542,8 +713,10 @@ function showTrace(turn) {
     mark.setAttribute("aria-label", markers[step.phase][1]);
     mark.append(icon(markers[step.phase][0]));
     const text = element("div");
+    const searchTitle = { wiki: "Wiki 找论文", keyword_search: "搜索正文关键词" };
     const titles = {
-      search: step.index > 1 ? "定向补搜" : "首轮检索",
+      search: searchTitle[step.tool] ?? (step.index > 1 ? "定向补搜" : "首轮检索"),
+      lookup: step.tool === "wiki" ? "Wiki 找论文" : "定位章节",
       open: step.table_number ? "回读表 " + step.table_number + " 原文" :
         step.page ? "回读第 " + step.page + " 页" : step.heading_path ? "回读章节" : "阅读原文",
       reuse: "复用会话证据", context: "用于回答的原文",
@@ -552,9 +725,15 @@ function showTrace(turn) {
     if (step.query) text.append(element("p", "evidence-query", step.query));
     if (step.kind === "search") {
       const scope = step.file_name ?? (step.document_id ? "指定文档" : "当前文档库");
-      const outcome = step.hit_count == null ? "" : " · 命中 " + step.hit_count + " 块 · 新增 " + step.passages.length + " 块";
+      const unit = step.tool === "wiki" ? " 篇候选论文" : " 块";
+      const outcome = step.hit_count == null ? "" : " · 命中 " + step.hit_count + unit;
+      const added = step.hit_count != null && !searchTitle[step.tool] ? " · 新增 " + step.passages.length + " 块" : "";
       const basis = step.scope_chunk_id ? " · 按实体定义选文" : "";
-      text.append(element("small", "timeline-detail", scope + basis + outcome));
+      text.append(element("small", "timeline-detail", scope + basis + outcome + added));
+    }
+    if (step.kind === "lookup") {
+      const unit = step.tool === "wiki" ? " 篇候选论文" : " 个章节";
+      text.append(element("small", "timeline-detail", step.hit_count + unit));
     }
     if (step.anchor) text.append(element("small", "timeline-detail", step.anchor.file_name + " · " + pageRange(step.anchor)));
     if (step.heading_path) {
@@ -614,11 +793,54 @@ function setEvidenceTab(tab) {
   showEvidence();
 }
 
-function submit(text, retry) {
+function openCommandView(buttonId) {
+  // 复用现有导航，清除指令文本，避免切回对话时恢复成待发送的草稿。
+  question.value = "";
+  showComposer();
+  byId(buttonId).click();
+}
+
+async function compactCurrentThread() {
+  const owner = thread;
+  if (running?.thread === owner) {
+    toast("请在当前问答完成后压缩对话。");
+    return;
+  }
+  const anchor = owner.turns.at(-1);
+  question.value = "";
+  showComposer();
+  try {
+    const result = await json(`/api/conversations/${owner.id}/compact`, {
+      method: "POST", headers: { "X-EvidenceFlow-Workspace": "1" },
+    });
+    if (result.compacted && anchor) {
+      anchor.manualCompaction = result;
+      persist(owner);
+    }
+    if (thread !== owner) return;
+    contextMeter.refresh();
+    if (result.compacted && anchor) showChat({ toEnd: true });
+    else toast(result.compacted ? "已压缩上下文。" : "当前对话没有需要压缩的历史。");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function searchCommand(query) {
+  // 发送实际问句，沿用原有检索开关和排队机制。
+  question.value = query;
+  byId("force-search").checked = true;
+  showComposer();
+  submit(query);
+}
+
+function submit(text, retry, clarificationTurnId) {
   const query = text.trim();
-  if (!query || (running && (running.thread !== thread || running.followUp || running.stopping || retry))) return;
+  if (!query || loadingHistory.has(thread) ||
+      (running && (running.thread !== thread || running.followUp || running.stopping || retry))) return;
   // 在发送时固定文档身份，重试同一轮时沿用该范围。
-  const turn = retry ?? { id: crypto.randomUUID(), query, documentId: thread.draftScope?.document_id };
+  const turn = retry ?? { id: crypto.randomUUID(), query, documentId: thread.draftScope?.document_id,
+    clarificationTurnId };
   const modelOptions = modelCatalog ? {
     model: byId("composer-model").value, thinking: byId("composer-thinking").value || undefined,
   } : undefined;
@@ -640,6 +862,7 @@ async function runTurn(owner, { turn, retry, settings, modelOptions, forceSearch
   turn.steps = [];
   turn.evidenceActions = [];
   turn.result = null;
+  turn.saved = false;
   if (retry && !resume) turn.progressOpen = true;
   if (!retry) {
     owner.turns.push(turn);
@@ -662,7 +885,8 @@ async function runTurn(owner, { turn, retry, settings, modelOptions, forceSearch
   showEvidence();
   try {
     const payload = { query: turn.query, thread_id: owner.id, turn_id: turn.id,
-      document_id: turn.documentId, settings, model_options: modelOptions, force_search: forceSearch };
+      document_id: turn.documentId, clarification_turn_id: turn.clarificationTurnId,
+      settings, model_options: modelOptions, force_search: forceSearch };
     const result = await askStream(payload, (type, data) => {
       if (type === "start") {
         run.id = data.run_id;
@@ -691,6 +915,10 @@ async function runTurn(owner, { turn, retry, settings, modelOptions, forceSearch
       await run.playback.finish(preview);
     }
     turn.result = result;
+    if (result.saved) {
+      turn.saved = true;
+      owner.serverSaved = true;
+    }
   } catch (error) {
     turn.result = interrupted(turn.steps, error.message);
     turn.evidenceActions = turn.evidenceActions.map((row) =>
@@ -707,9 +935,12 @@ async function runTurn(owner, { turn, retry, settings, modelOptions, forceSearch
       if (thread === owner) question.value = owner.draft;
     }
     persist(owner);
+    showHistory();
     const nearBottom = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 30;
     showChat({ toEnd: nearBottom && !retry && thread === run.thread });
     showEvidence();
+    // SSE 结束后检查点已落盘，刷新该会话的历史用量。
+    if (thread === owner) contextMeter.refresh();
   }
   if (run.followUp && !run.stopping && !["cancelled", "failed"].includes(turn.result.status)) {
     return runTurn(owner, run.followUp);
@@ -740,18 +971,21 @@ function suggest(query, scope = null) {
   question.focus();
 }
 
-function threadDialog(mode) {
+function threadDialog(mode, item = thread) {
   const deleting = mode === "delete";
+  if (deleting && running?.thread === item) return;
   const modal = byId("thread-dialog");
   const input = byId("dialog-input");
   const confirm = byId("dialog-confirm");
-  dialogAction = { mode, thread };
+  dialogAction = { mode, thread: item };
   byId("thread-menu").open = false;
   byId("dialog-title").textContent = deleting ? "删除对话" : "重命名对话";
-  byId("dialog-description").hidden = !deleting;
+  const description = byId("dialog-description");
+  description.hidden = !deleting;
+  if (deleting) description.textContent = `「${titleOf(item)}」的问答和上下文将永久删除，无法恢复。`;
   byId("dialog-label").hidden = deleting;
   input.required = !deleting;
-  input.value = deleting ? "" : titleOf(thread);
+  input.value = deleting ? "" : titleOf(item);
   confirm.textContent = deleting ? "删除" : "保存";
   confirm.className = deleting ? "button danger" : "button primary";
   modal.showModal();
@@ -797,7 +1031,7 @@ const agentSettings = initAgentSettings({ currentThread: () => thread, titleOf, 
 byId("nav-settings").addEventListener("click", () => showView("settings"));
 
 byId("new-chat").addEventListener("click", () => {
-  openThread(thread.turns.length ? newThread() : thread);
+  openThread(thread.turns.length || thread.serverSaved ? newThread() : thread);
   question.focus();
 });
 byId("thread-search").addEventListener("input", showHistory);
@@ -813,6 +1047,7 @@ byId("open-history").addEventListener("click", () => {
   drawer = "history";
   chrome();
   byId("close-history").focus();
+  void loadHistory();
 });
 byId("toggle-evidence").addEventListener("click", () => {
   if (drawer === "evidence") closeDrawer();
@@ -854,14 +1089,14 @@ byId("clear-document-scope").addEventListener("click", () => {
 document.querySelectorAll("[data-prompt]").forEach((card) => card.addEventListener("click", () => suggest(card.dataset.prompt)));
 question.addEventListener("input", showComposer);
 question.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.key === "Enter" && !event.defaultPrevented && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     if (!byId("send-question").disabled) byId("composer").requestSubmit();
   }
 });
 byId("composer").addEventListener("submit", (event) => {
   event.preventDefault();
-  submit(question.value);
+  if (!slashMenu.submit()) submit(question.value);
 });
 byId("rename-thread").addEventListener("click", () => threadDialog("rename"));
 byId("delete-thread").addEventListener("click", () => threadDialog("delete"));
@@ -870,24 +1105,34 @@ byId("dialog-form").addEventListener("submit", async (event) => {
   if (event.submitter?.value !== "confirm" || !dialogAction) return;
   const { mode, thread: item } = dialogAction;
   if (mode === "rename") {
+    event.preventDefault();
     const title = byId("dialog-input").value.trim();
     if (!title) {
-      event.preventDefault();
       byId("dialog-input").focus();
       return;
     }
+    try {
+      await request(`/api/conversations/${item.id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", "X-EvidenceFlow-Workspace": "1" },
+        body: JSON.stringify({ title }),
+      });
+    } catch (error) {
+      toast(error.message || "无法保存会话名称。");
+      return;
+    }
     item.title = title;
+    byId("thread-dialog").close();
     persist(item);
     showHistory();
     showChat();
   } else {
     event.preventDefault();
     const confirm = byId("dialog-confirm");
+    if (confirm.disabled) return;
     confirm.disabled = true;
     try {
       await request("/api/conversations/" + item.id,
         { method: "DELETE", headers: { "X-EvidenceFlow-Workspace": "1" } });
-      localStorage.removeItem(THREAD_KEY + item.id);
     } catch (error) {
       toast(error.message || "无法删除此对话。");
       return;
@@ -895,12 +1140,30 @@ byId("dialog-form").addEventListener("submit", async (event) => {
       confirm.disabled = false;
     }
     byId("thread-dialog").close();
-    threads = threads.filter((saved) => saved !== item);
-    openThread(threads[0] ?? newThread());
+    historyRequest += 1;
+    forgetThread(item.id);
+    if (thread === item) openThread(threads[0] ?? newThread());
+    else showHistory();
+    if (drawer === "history" || !phone.matches) byId("new-chat").focus();
+    toast("对话已永久删除。");
   }
+});
+// 同源标签页同步删除，切回其他端口时向服务端核对历史。
+window.addEventListener("storage", (event) => {
+  if (event.newValue !== null || !event.key?.startsWith(THREAD_KEY)) return;
+  const id = event.key.slice(THREAD_KEY.length);
+  if (running?.thread.id === id) return;
+  historyRequest += 1;
+  forgetThread(id);
+  if (thread.id === id) openThread(threads[0] ?? newThread());
+  else showHistory();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void loadHistory();
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    if (byId("thread-dialog").open) return;
     if (drawer) closeDrawer();
     byId("thread-menu").open = false;
   }
@@ -910,6 +1173,7 @@ document.addEventListener("click", (event) => {
 });
 
 openThread(thread);
+void loadHistory();
 library.load();
 // 每个页面同一时间恢复一条曾订阅的任务，其他对话仍可正常浏览。
 const pendingOwner = [thread, ...threads.filter((item) => item !== thread)]

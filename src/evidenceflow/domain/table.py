@@ -7,6 +7,25 @@ from dataclasses import dataclass
 _TOP_K_ERROR_ABBREVIATION = re.compile(r"\b(top[\s-]+\d+\s+)err\b\.?", re.I)
 # 编号表的题面定位与查值使用同一匹配，避免把 Table 10 当作 Table 1。
 NUMBERED_TABLE_REF = re.compile(r"(?:\btable|表)\s*(\d+)(?![a-z\d])", re.I)
+# 会话只用真正的表题锚定旧表；正文中提到的表号不具备该身份。
+TABLE_CAPTION_START = re.compile(r"^\s*(?:table|tab\.|表)\s*(\d+)\s*(?:[:.：]|$|(?=results?\s+(?:on|for)\s))", re.I | re.M)
+PREVIOUS_TABLE_REF = re.compile(r"(?:刚才|上面|前面|此前|上一轮)(?:提到的)?(?:那|这|的)?(?:一)?(?:张|个)?表(?![明示述达])|"
+                                r"\b(?:the|that)\s+(?:same|previous)\s+table\b", re.I)
+# 具名结果表可按完整数据集名称定位，避免混入 Projected 等同名变体。
+DATASET_TABLE_REF = re.compile(
+    r"(?<![a-z\d-])([a-z][a-z\d]*(?:-[a-z\d]+)*)\s+"
+    r"(?:(?:benchmark\s+)?results?\s+table\b|(?:数据集\s*)?(?:实验|评测)?结果表)", re.I,
+)
+_RESULT_TABLE_LOCATION = re.compile(r"表号|表题|表头|\btable\s+(?:number|caption|header)\b", re.I)
+_BENCHMARK_DATASET = re.compile(r"在\s*([a-z][a-z\d-]*)\s*数据集上|\bon\s+(?:the\s+)?([a-z][a-z\d-]*)\s+dataset\b", re.I)
+
+
+def requested_result_table_datasets(query: str) -> set[str]:
+    """从具名结果表或含明确表格定位要求的评测问题中提取数据集。"""
+    datasets = DATASET_TABLE_REF.findall(query)
+    if not datasets and _RESULT_TABLE_LOCATION.search(query):
+        datasets = [zh or en for zh, en in _BENCHMARK_DATASET.findall(query)]
+    return {name.casefold() for name in datasets}
 
 
 @dataclass(frozen=True)
@@ -20,7 +39,7 @@ class TableGrid:
 def read_table_grid(content: str) -> TableGrid | None:
     """读取表号行之后的 TSV 表头和数据行，空行后的表注不参与取值。"""
     lines = content.partition("\n\n")[0].splitlines()
-    if len(lines) < 3:
+    if len(lines) < 3 or "\t" not in lines[1]:
         return None
     return TableGrid(tuple(lines[1].split("\t")), tuple(tuple(line.split("\t")) for line in lines[2:]))
 

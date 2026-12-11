@@ -135,6 +135,23 @@ class MilvusEvidenceSnapshot(SnapshotNavigator):
         chunks = self._query(expression, min(doc.chunk_count, _MAX_ROWS), document_id=document_id)
         return tuple(sorted(chunks, key=lambda chunk: chunk.chunk_index))
 
+    def document_chunks(self, document_id: str) -> list[DocumentChunk]:
+        """分页读取单篇正文，避免每读一块都重新扫描章节目录。"""
+        doc = self.document(document_id)
+        chunks = []
+        iterator = self._client.query_iterator(
+            collection_name=self.collection_name, filter=_scope(document_id), batch_size=256,
+            output_fields=list(MILVUS_CHUNK_FIELDS), **_READ,
+        )
+        try:
+            while batch := iterator.next():
+                chunks.extend(self._decode(row, document_id=document_id) for row in batch)
+        finally:
+            iterator.close()
+        if len(chunks) != doc.chunk_count or len({c.chunk_index for c in chunks}) != doc.chunk_count:
+            raise MilvusSnapshotError("Milvus 文档片段目录与正文不一致")
+        return sorted(chunks, key=lambda chunk: chunk.chunk_index)
+
     def _table_candidates(self, document_id: str) -> Sequence[DocumentChunk]:
         """表号是原文定位符，直接在已选论文中读取表题候选。"""
         doc = self.document(document_id)

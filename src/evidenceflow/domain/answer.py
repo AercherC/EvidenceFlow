@@ -6,7 +6,7 @@ from evidenceflow.domain.chunk import (
     RerankedRetrievedChunk,
     RetrievedChunk,
 )
-from evidenceflow.domain.generation import AnswerStatus
+from evidenceflow.domain.generation import AnswerStatus, ClarificationOption
 
 
 class SourceReference(BaseModel):
@@ -52,7 +52,8 @@ class RAGAnswer(BaseModel):
         description="answered 表示已回答；insufficient_context 下用 clarification_required 区分澄清和缺证。"
     )
     clarification_required: bool = Field(default=False, description="等待用户明确所指对象或实验条件；该标志不代表语义已独立核验。")
-    answer: str = Field(description="LLM 基于 Context 生成的回答文本。")
+    clarification_options: tuple[ClarificationOption, ...] = ()
+    answer: str = Field(description="面向用户的答文，包括原文取证结果和对所给文本的直接处理。")
     missing_parts: tuple[int, ...] | None = Field(default=None, description="缺项序号。None 表示未逐项检查。")
     unverified_parts: tuple[int, ...] = Field(default=(), description="本轮未完成核验的题号，从 1 开始，与已判缺证的项分开。")
     sources: list[SourceReference] = Field(

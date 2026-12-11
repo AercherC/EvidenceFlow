@@ -9,11 +9,15 @@ from contextlib import AbstractContextManager, nullcontext
 
 from evidenceflow.domain.chunk import DocumentChunk
 from evidenceflow.domain.evidence import EvidenceIndexIdentity, EvidenceNeighborhood, IndexedDocument, IndexedSection, SourceCatalogText
+from evidenceflow.domain.table import TABLE_CAPTION_START
 
 # A neighbourhood is deliberately small: the anchor plus at most three neighbours on each side.
 MAX_NEIGHBOR_RADIUS = 3
 _CAPTION_START = re.compile(r"^(?:fig\.?|figure|table)\s+(?:\d+|[IVX]+)\b", re.IGNORECASE)
-_TABLE_TITLE = re.compile(r"^\s*(?:table|tab\.|表)\s*(\d+)\s*(?:[:.：]|$)", re.I | re.M)
+_TABLE_DATASET_TITLE = re.compile(
+    r"^\s*(?:table|tab\.|表)\s*(\d+)[\s:.：]+(?:quantitative\s+)?results?\s+(?:on|for)\s+"
+    r"(?:the\s+)?([a-z][a-z\d-]*)(?![a-z\d-])", re.I,
+)
 
 
 class EvidenceNavigationError(RuntimeError):
@@ -94,6 +98,10 @@ class SnapshotNavigator(ABC):
     def document_chunk(self, document_id: str, offset: int) -> DocumentChunk:
         """按文档内已索引片段的 0-based 顺序读取，跳过位置缺口。"""
 
+    def document_chunks(self, document_id: str) -> list[DocumentChunk]:
+        """按原文顺序读取一篇文档，供入库后的离线整理使用。"""
+        return [self.document_chunk(document_id, offset) for offset in range(self.document(document_id).chunk_count)]
+
     @abstractmethod
     def document_page(self, document_id: str, page: int) -> tuple[DocumentChunk, ...]:
         """读取一篇论文的指定物理页，包含与该页相交的原文块。"""
@@ -105,7 +113,7 @@ class SnapshotNavigator(ABC):
     def document_table(self, document_id: str, number: str) -> tuple[DocumentChunk, ...]:
         """按表题定位结构化表块，旧索引以唯一表题所在的原文页补齐列头和表体。"""
         captions = [chunk for chunk in self._table_candidates(document_id)
-                    if (title := _TABLE_TITLE.match(chunk.content)) and title[1] == number]
+                    if (title := TABLE_CAPTION_START.match(chunk.content)) and title[1] == number]
         table_ids = {chunk.metadata.get("table_id") for chunk in captions}
         if len(table_ids) == 1 and None not in table_ids:
             return tuple(sorted(captions, key=lambda chunk: chunk.chunk_index))
@@ -115,9 +123,24 @@ class SnapshotNavigator(ABC):
         page, = pages
         chunks = self.document_page(document_id, page)
         # 旧索引同页多表且没有结构归属时，整页不能当作单张表的证据。
-        if any((title := _TABLE_TITLE.match(chunk.content)) and title[1] != number for chunk in chunks):
+        if any((title := TABLE_CAPTION_START.match(chunk.content)) and title[1] != number for chunk in chunks):
             return ()
         return chunks
+
+    def document_table_caption(self, document_id: str, dataset: str) -> tuple[str, DocumentChunk] | None:
+        """按完整数据集名定位唯一编号的结果表，返回原文表题作为定位锚点。"""
+        matches: dict[str, list[DocumentChunk]] = {}
+        for chunk in self._table_candidates(document_id):
+            title = _TABLE_DATASET_TITLE.match(chunk.content)
+            if title and title[2].casefold() == dataset.casefold():
+                matches.setdefault(title[1], []).append(chunk)
+        if len(matches) != 1:
+            return None
+        number, = matches
+        captions = matches[number]
+        if len({(chunk.page_start, chunk.metadata.get("table_id")) for chunk in captions}) != 1:
+            return None
+        return number, min(captions, key=lambda chunk: chunk.chunk_index)
 
     @abstractmethod
     def _positions(self, document_id: str, start: int, end: int) -> dict[int, DocumentChunk]:
@@ -337,7 +360,7 @@ class EvidenceNavigator(SnapshotNavigator):
         """使用内存中的同篇原文查找表题，返回独立块副本。"""
         self.document(document_id)
         return [self.chunk(chunk.chunk_id) for chunk in self._by_document[document_id].values()
-                if _TABLE_TITLE.match(chunk.content)]
+                if TABLE_CAPTION_START.match(chunk.content)]
 
     def _section_rows(self, document_id: str) -> Sequence[tuple[str, int, str | None]]:
         """复用内存快照的章节元数据。"""

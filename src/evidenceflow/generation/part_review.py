@@ -16,6 +16,7 @@ from evidenceflow.generation.grounded_parts import (
 from evidenceflow.generation.table_lookup import review_table_value_conflicts
 from evidenceflow.generation.value_bindings import ordered_value_conflicts, parallel_subject_value_conflicts
 from evidenceflow.llm.base import remaining_llm_time
+from evidenceflow.llm.usage import evidence_message
 
 
 def review_part_completion(
@@ -53,7 +54,7 @@ def review_part_completion(
         )
     raw = call_llm(
         [LLMMessage(role="system", content=instruction),
-         LLMMessage(role="user", content=json.dumps(material, ensure_ascii=False))],
+         evidence_message(json.dumps(material, ensure_ascii=False), json.dumps(material["cited_sources"], ensure_ascii=False))],
         schema_name=schema_name, json_schema=review_type.model_json_schema(),
     )
     remaining_llm_time()

@@ -87,9 +87,12 @@ _DOCUMENT_REFERENCE = re.compile(
     r"|这篇|那篇|该(?:文|论文|研究|方法|模型|实验|数据集)|这项研究|他们|她们|它们|那它|^(?:它|作者)",
     re.IGNORECASE,
 )
+# 工作台支持在题首明确给出 PDF 文件名作为整题的原文范围。
+PDF_QUESTION_PREFIX = re.compile(r"^(?P<file>[^\r\n]+?\.pdf)\s*(?:后问|问)\s*[:：]\s*", re.I)
 _COMPARISON = re.compile(
     r"\b(?:versus|vs\.?|compar(?:e|ing|ed\s+(?:with|to))|(?:comparisons?|differences?)\s+between)\b"
-    r"|比较|对比|相比", re.IGNORECASE,
+    # 表名中的“对比表”指篇内证据；同句另有对比动作时仍会识别为比较请求。
+    r"|(?:比较|对比)(?!\s*(?:结果\s*)?表)|相比", re.IGNORECASE,
 )
 _GENERIC_BASELINES = r"(?:existing|previous|prior|other) (?:approaches|methods|models|systems)"
 # 识别缺少比较主体的泛问。技术名称、数据集或任务等独立线索仍可触发检索。
@@ -200,6 +203,8 @@ class QuestionPlan:
     answer_requirements: str | None = None
     interpretation_calls: int = 0
     clarification: str | None = None
+    # 已按当前快照核对的旧引文表题，用于旧索引缺少独立结构化表格时的同篇回读。
+    table_followup_anchor: str | None = None
 
     def source_identity_for_part(self, index: int) -> tuple[str, str | None] | None:
         """返回复核所需的文档范围与已核实的名称，整题选定文档优先。"""

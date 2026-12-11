@@ -350,9 +350,26 @@ def _table_windows(group, tokenizer, budget):
     if caption is None or len(group) < 2:
         return []
     title = re.match(r"(?:table|tab\.|表)\s*(\d+)\b", caption[0].strip(), re.I)
+    if not title:
+        return []
     # 带横线的复杂表已在解析阶段按区域坐标还原；普通表仍走原有块级恢复。
-    rows = caption[2].get("table_rows") or table_rows([u[2] for u in group if u is not caption])
-    if not title or not rows:
+    body_units = [u for u in group if u is not caption]
+    rows = caption[2].get("table_rows") or table_rows([u[2] for u in body_units])
+    if not rows and caption[2].get("ruled_table_body"):
+        # 表体区域已核验，列对应未恢复。每块重复原表题，原始表体不写成可执行的 TSV。
+        prefix = caption[0].strip() + SEGMENT_BOUNDARY
+        body_budget = budget - _count_tokens(tokenizer, prefix)
+        if body_budget <= 0:
+            return []
+        windows = _pack_element_windows(body_units, tokenizer, body_budget, 0)
+        for window in windows:
+            text = prefix + window["text"]
+            if _count_tokens(tokenizer, text) > budget:
+                return []
+            window.update(text=text, elements=[caption[2], *window["elements"]],
+                          element_ids=[*caption[1], *window["element_ids"]], table_id=caption[2]["element_id"])
+        return windows
+    if not rows:
         return []
     header, *body = rows
     prefix = f"Table {title[1]}:\n" + "\t".join(header)
@@ -402,7 +419,7 @@ def _link_continued_tables(table_groups, windows):
     linked = {}
     for identity, group in table_groups.items():
         caption = next((u[2] for u in group if u[2]["element_type"] == "table_caption"), None)
-        if caption is None:
+        if caption is None or caption.get("ruled_table_body"):
             continue
         match = re.match(r"(?:table|tab\.)\s*(\d+)\b", caption["text"].strip(), re.I)
         if not match:

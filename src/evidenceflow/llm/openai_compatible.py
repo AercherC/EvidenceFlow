@@ -185,11 +185,20 @@ class OpenAICompatibleLLMClient:
 
         return self._max_attempts
 
+    def close(self) -> None:
+        """关闭短生命周期任务使用的 HTTP 连接。"""
+        self._client.close()
+
     @property
     def last_usage(self) -> dict | None:
         """Token usage of the current thread's most recent call; None when the service returned no usage."""
 
         return self._last_usage
+
+    @property
+    def structured_output_mode(self) -> str:
+        """说明完整响应 Schema 是否随请求发送，供缺少服务端用量时估算。"""
+        return self._structured_output_mode
 
     def generate(self, messages: Sequence[LLMMessage]) -> str:
         """Call Chat Completions, normalising every provider/transport failure into LLMRequestError."""

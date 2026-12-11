@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from evidenceflow.citation import CitationValidationError, assemble_rag_answer
@@ -40,6 +41,28 @@ class GeneratorProtocol(Protocol):
     def generate(self, query: str, context: BuiltContext) -> GeneratedAnswer: ...
 
 
+@dataclass(frozen=True)
+class GroundedAnswerService:
+    """单轮 RAG 与 Agent 共用的生答服务，仅消费调用方已装包的原文。"""
+
+    generator: GeneratorProtocol
+
+    def generate(self, query: str, context: BuiltContext, **options) -> GeneratedAnswer:
+        """生产生成器接收来源范围、题项及预算回调，普通实现沿用最小接口。"""
+        if isinstance(self.generator, Generator):
+            return self.generator.generate(query, context, **options)
+        return self.generator.generate(query, context)
+
+    @staticmethod
+    def finalize(
+        query: str, generated: GeneratedAnswer, context: BuiltContext,
+        retrieved_chunks: list[RetrievedChunk | RerankedRetrievedChunk], *, recorder: TraceRecorder | None = None,
+    ) -> RAGAnswer:
+        """按生答时的同一份标签映射校验和交付引用。"""
+        return assemble_rag_answer(query=query, generated_answer=generated, built_context=context,
+                                   retrieved_chunks=retrieved_chunks, trace_recorder=recorder)
+
+
 class RAGService:
     """Orchestrate the existing components in the frozen order only, and return a Citation-validated RAGAnswer."""
 
@@ -60,8 +83,16 @@ class RAGService:
 
         self._retriever = retriever
         self._context_builder = context_builder
-        self._generator = generator
+        self._grounded_answer = GroundedAnswerService(generator)
         self.trace_recorder = trace_recorder
+
+    @property
+    def _generator(self) -> GeneratorProtocol:
+        return self._grounded_answer.generator
+
+    @_generator.setter
+    def _generator(self, generator: GeneratorProtocol) -> None:
+        self._grounded_answer = GroundedAnswerService(generator)
 
     def answer(self, query: str) -> RAGAnswer:
         """Run Retrieve->Context->Generate->Citation, letting errors propagate unchanged."""
@@ -86,19 +117,10 @@ class RAGService:
             built_context = self._context_builder.build(retrieved_chunks)
             record_built_context(recorder, built_context)
             stage = "generation"
-            if isinstance(self._generator, Generator):
-                # 传递同一份来源计划；格式和引用修复统一由生成器负责。
-                generated_answer = self._generator.generate(query, built_context, plan=plan)
-            else:
-                generated_answer = self._generator.generate(query, built_context)
+            generated_answer = self._grounded_answer.generate(query, built_context, plan=plan)
             stage = "citation_validation"
-            answer = assemble_rag_answer(
-                query=query,
-                generated_answer=generated_answer,
-                built_context=built_context,
-                retrieved_chunks=retrieved_chunks,
-                trace_recorder=recorder,
-            )
+            answer = self._grounded_answer.finalize(query, generated_answer, built_context,
+                                                    retrieved_chunks, recorder=recorder)
         except Exception as exc:
             # 修复后的引用可能在生成器内被拒绝，监控仍归入原有的引用校验失败类别。
             if stage == "generation" and isinstance(exc, CitationValidationError):

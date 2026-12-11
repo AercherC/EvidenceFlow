@@ -748,7 +748,7 @@ def _split_trailing_table_captions(blocks: list[dict]) -> list[dict]:
 
 
 def _bind_ruled_tables(page, blocks: list[dict], words: list[tuple], document_id: str, page_number: int) -> None:
-    """仅在表题邻接的同宽横线区域可唯一恢复时绑定原词、块和矩形表。"""
+    """以最近的同宽横线确定表题在表体哪一侧，另一张表题截断横线族。"""
     captions = [b for b in blocks if b["element_type"] == "table_caption"]
     if not captions:
         return
@@ -763,35 +763,43 @@ def _bind_ruled_tables(page, blocks: list[dict], words: list[tuple], document_id
     if not lines:
         return
     for caption in captions:
-        x, top, right, _ = caption["bbox"]
+        x, top, right, end = caption["bbox"]
         height = max((w[3] - w[1] for w in words if w[5] == caption["block_index"]), default=10)
-        candidates = [line for line in lines if line[2] <= top and top - line[2] <= 3 * height
-                      and min(right, line[1]) - max(x, line[0]) > .5 * (right - x)]
+        candidates = []
+        for line in lines:
+            y = line[2]
+            if min(right, line[1]) - max(x, line[0]) <= .5 * (right - x):
+                continue
+            if 0 <= y - end <= 3 * height:
+                candidates.append((y - end, 1, line))
+            elif 0 <= top - y <= 3 * height:
+                candidates.append((top - y, -1, line))
         if not candidates:
             continue
-        distance = min(top - line[2] for line in candidates)
-        bottom_lines = [line for line in candidates if abs(top - line[2] - distance) < 0.5]
-        if len(bottom_lines) != 1:
+        candidates.sort()
+        distance, direction, (left, edge, boundary) = candidates[0]
+        if len(candidates) > 1 and abs(candidates[1][0] - distance) < 0.5:
             continue
-        left, edge, bottom = bottom_lines[0]
         width = edge - left
-        if any(other is not caption and 0 <= other["bbox"][1] - bottom <= 3 * height
+        outside_y = 1 if direction == -1 else 3
+        if any(other is not caption and 0 <= (boundary - other["bbox"][outside_y]) * direction <= 3 * height
                and min(edge, other["bbox"][2]) - max(left, other["bbox"][0]) > .5 * width
                for other in captions):
             continue  # 一个区域邻接多个候选表题时不猜归属。
-        peers = sorted((line for line in lines if line[2] <= bottom and
+        peers = sorted((line for line in lines if (line[2] - boundary) * direction >= 0 and
                         abs(line[0] - left) <= .02 * width and abs(line[1] - edge) <= .02 * width),
-                       key=lambda line: line[2], reverse=True)
+                       key=lambda line: (line[2] - boundary) * direction)
         family = [peers[0]]
         for line in peers[1:]:
             # 相同栏宽的邻表必须以题注为界，不能跨题注并表。
-            if any(other is not caption and line[2] < other["bbox"][1] < family[-1][2]
+            low, high = sorted((line[2], family[-1][2]))
+            if any(other is not caption and low < other["bbox"][1] < high
                    and min(edge, other["bbox"][2]) > max(left, other["bbox"][0]) for other in captions):
                 break
             family.append(line)
         if len(family) < 3:
             continue
-        upper = family[-1][2]
+        upper, bottom = sorted((boundary, family[-1][2]))
         selected = [w for w in words if left <= (w[0] + w[2]) / 2 <= edge
                     and upper <= (w[1] + w[3]) / 2 <= bottom]
         if not selected:
@@ -807,13 +815,18 @@ def _bind_ruled_tables(page, blocks: list[dict], words: list[tuple], document_id
         # 一个文本块跨越区域边界时无法提供干净的原文来源，放弃绑定。
         if any(w[5] in ids and w not in selected_set for w in words):
             continue
+        if any(owner.get("parent_id") or owner["element_type"] == "table_caption" for owner in owners):
+            continue
         rows = grouped_numeric_rows(selected) or mixed_text_rows(selected)
-        if not rows or len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
-            continue
-        if any(not isinstance(cell, str) or "\t" in cell or "\n" in cell for row in rows for cell in row):
-            continue
         identity = _element_id(document_id, page_number, caption["block_index"])
-        caption["table_rows"] = rows
+        if (len(rows) >= 2 and all(len(row) == len(rows[0]) for row in rows)
+                and all(isinstance(cell, str) and "\t" not in cell and "\n" not in cell for row in rows for cell in row)):
+            caption["table_rows"] = rows
+        elif direction == 1 and has_numeric_cells(selected):
+            # 可唯一确认表体但多行表头无法安全还原成列，只保存原文块的归属。
+            caption["ruled_table_body"] = True
+        else:
+            continue
         for owner in owners:
             owner.update(element_type="table", on_furniture=False, parent_id=identity)
 
@@ -833,7 +846,8 @@ def _bind_table_regions(blocks: list[dict], document_id: str, page: int) -> None
 
     # 表头首格可能与章节名重名；空间区域证据优先于暂定的标题分类。
     candidates = [b for b in blocks if b["element_type"] in {"paragraph", "title"} and _is_table_body(b["text"])]
-    captions = [b for b in blocks if b["element_type"] == "table_caption" and not b.get("table_rows")]
+    captions = [b for b in blocks if b["element_type"] == "table_caption"
+                and not (b.get("table_rows") or b.get("ruled_table_body"))]
     regions = []
     # 块间空白及夹在中间的正文/表题形成边界，避免两张表因共享列坐标而串联。
     for item in sorted(candidates, key=lambda b: (b["bbox"][1], b["bbox"][0])):

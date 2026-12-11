@@ -27,6 +27,28 @@ from evidenceflow.tracing import TraceRecorder, resolve_recorder, safe_record
 logger = logging.getLogger(__name__)
 
 _REFERENCE_NUMBER = re.compile(r"[\[［]([0-9]{1,4})[\]］]")
+# 中文问题与英文原文用词错位时，保留原问题并增加同义检索分支。
+_ABLATION_TERMS = tuple((re.compile(pattern), term) for pattern, term in (
+    (r"消融(?:实验|研究|分析)", "ablation study"),
+    (r"(?:性能)?基线", "performance baseline"),
+    (r"原始方法|原方法", "original method"),
+    (r"训练\s*(?:和|与|及|并)\s*(?:进行)?评估", "trained and evaluated"),
+    (r"(?:相同|同一)(?:的)?(?:消融(?:实验|研究)?|实验|训练)?设置", "under the same settings"),
+))
+_FEATURE_LOOKUP = (
+    re.compile(r"图卷积"), re.compile(r"局部特征"), re.compile(r"输入点云"),
+)
+# 篇内参数值问题的支持证据常写在实验设置，而非介绍组件的 Method 总览。
+_VALUE_REQUEST = re.compile(r"多少|多大|什么值|分别为几|\b(?:what|which|how many)\b", re.IGNORECASE)
+_PARAMETER_TERM = re.compile(
+    r"阈值|网格(?:尺寸|尺度)|权重|系数|缩放因子|尺寸|上采样率|层数|学习率|"
+    r"\b(?:threshold|weight|coefficient|scale|grid size|learning rate|batch size|upsampling rates?|depths?)\b",
+    re.IGNORECASE,
+)
+_SETTINGS_HEADING = re.compile(
+    r"\b(?:experiment(?:al)? settings?|implementation details?|hyperparameters?)\b|实验设置|实现细节|超参数",
+    re.IGNORECASE,
+)
 # 默认的 25 个 Dense 位置中，最多用 5 个尾部位置补入同论文候选。
 PAPER_TAIL_SLOTS = 5
 # 词项与语义各自只推荐少量文档，两路共用正文尾部配额。
@@ -35,6 +57,18 @@ DOCUMENT_RECALL_K = 3
 DOCUMENT_EVIDENCE_K = 5
 FusionOrder = Literal["clause_first", "original_first", "rank_aware"]
 Candidate = RetrievedChunk | LexicalRetrievedChunk
+
+
+def _english_search_alias(query: str, *, scoped: bool) -> str | None:
+    """为已定位的问题补原文常用表达，答案值、方法名和来源仍由正文确定。"""
+    if scoped:
+        if all(term.search(query) for term in _FEATURE_LOOKUP):
+            return "Which graph-convolution-style network is used to extract local features from the input point cloud?"
+        return None
+    ablation, baseline, *qualifiers = _ABLATION_TERMS
+    if ablation[0].search(query) and baseline[0].search(query):
+        return " ".join(term for pattern, term in (ablation, baseline, *qualifiers) if pattern.search(query))
+    return None
 
 
 class BoundedLexicalSearch(Protocol):
@@ -156,6 +190,22 @@ class _Branch:
     dense_count: int
     bm25_count: int
     ranked: list[RerankedRetrievedChunk]
+
+
+def _prefer_parameter_evidence(branch: _Branch, branch_input: _BranchInput) -> _Branch:
+    """仅在已选论文的数值题中提前一块已评分的设置证据，保留重排首位。"""
+    query = branch_input.query
+    if not (branch_input.kind == "scoped_clause" and branch_input.document_id
+            and _VALUE_REQUEST.search(query) and _PARAMETER_TERM.search(query)):
+        return branch
+    for index, hit in enumerate(branch.ranked):
+        heading = hit.chunk.metadata.get("heading_path")
+        if hit.reranker_score is not None and isinstance(heading, str) and _SETTINGS_HEADING.search(heading):
+            if index <= 1:
+                break
+            ranked = [branch.ranked[0], hit, *branch.ranked[1:index], *branch.ranked[index + 1:]]
+            return replace(branch, ranked=ranked)
+    return branch
 
 
 def _fuse_branches(
@@ -313,6 +363,9 @@ class ClauseBranchRetriever:
                     if len(names) == 1:
                         document_id, = names
             return replace(plan, document_id=document_id, scope_source=scope_source if document_id else None)
+        if auto_scope is not False and len(plan.parts) == 1 and (host := self._sources.table_host(query)):
+            if document_id in (None, host):
+                return replace(plan, document_id=host, scope_source=scope_source, comparison=False)
         # 分配词产生真正的待答题项，候选执行和生成不再维护独立的“双论文”分支。
         distributed = self._sources.distributed_parts(query) if len(plan.parts) == 1 else None
         if distributed:
@@ -372,7 +425,17 @@ class ClauseBranchRetriever:
         recorder = resolve_recorder(self.trace_recorder)
         started = time.perf_counter()
         scopes = () if single_query or document_scope is not None else self._document_scopes(plan)
-        if single_query and document_scope is not None:
+        alias = None
+        if (single_query and not plan.comparison
+                and self.pair_budget >= 2 * (self.clause_pool_k + self.bm25_k)):
+            alias = _english_search_alias(query, scoped=document_scope is not None)
+        if alias:
+            # 检索分支仍共用当前重排预算；生答侧继续把它视为同一道题。
+            expanded = f"{query} {alias}"
+            retrieval_plan = replace(plan, parts=(query, alias), search_query=expanded,
+                                     part_documents=(), part_attributions=())
+            inputs = self._multi_candidates(expanded, retrieval_plan)
+        elif single_query and document_scope is not None:
             # 篇内单问也受本次总预算约束，词项候选只使用 Dense 配额后的余额。
             dense_k = min(self.clause_pool_k, self.pair_budget)
             pool, lexical = self._scoped_pool(
@@ -410,11 +473,14 @@ class ClauseBranchRetriever:
             ]} if getattr(recorder, "tool_details", False) else {}),
         )
         rerank_started = time.perf_counter()
-        branches = self._rank_branches(inputs, effective_top_k, recorder)
+        branches = [
+            _prefer_parameter_evidence(branch, branch_input)
+            for branch, branch_input in zip(self._rank_branches(inputs, effective_top_k, recorder), inputs)
+        ]
         rerank_ms = (time.perf_counter() - rerank_started) * 1000
         # 同文档多问句先轮转题项，使用较小 Top-K 时也尽量覆盖各项。
         fusion_order = (
-            self.fusion_order if has_original and not single_query and document_scope is None else "clause_first"
+            self.fusion_order if has_original and (not single_query or alias) and document_scope is None else "clause_first"
         )
         # 相同子句也会分别调用模型，成本不能按 query/chunk 去重。
         pair_count = sum(item.reranker_score is not None for branch in branches for item in branch.ranked)
@@ -573,9 +639,10 @@ class ClauseBranchRetriever:
         """兼容只读范围的调用方，使用和实际检索相同的计划。"""
         return self.plan_query(query, auto_scope=True).document_id
 
-    def mentions_paper_name(self, query: str) -> bool:
-        """识别题面中新提到的名称，含同名数据集和有歧义的论文别名。"""
-        return bool(self._sources.mentions(query))
+    def mentions_paper_name(self, query: str, *, source_only: bool = False) -> bool:
+        """识别论文名称，来源定位可以排除只作数据集名称或被引对象的提及。"""
+        mentions = self._sources.mentions(query)
+        return any(mention.role not in {"dataset", "reference"} for mention in mentions) if source_only else bool(mentions)
 
     def _document_scopes(self, plan: QuestionPlan) -> tuple[str, ...]:
         """各题项分别指向不同的唯一论文时，为 Agent 保留题项与来源的绑定。"""

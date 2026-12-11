@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evidenceflow.domain.chunk import DocumentChunk, RerankedRetrievedChunk, RetrievedChunk
+from evidenceflow.domain.chunk import DocumentChunk, LexicalRetrievedChunk, RerankedRetrievedChunk, RetrievedChunk
 from evidenceflow.domain.evidence import EvidenceIndexIdentity, EvidenceNeighborhood, IndexedDocument, IndexedSection
 from evidenceflow.domain.grounding import quote_in_source
 from evidenceflow.domain.question import (
@@ -134,9 +134,10 @@ class EvidenceTools:
         document_id, = verified
         return replace(plan, document_id=document_id, scope_source="entity", scope_chunk_id=verified[document_id])
 
-    def mentions_paper_name(self, query: str) -> bool:
-        """判断题面是否点名当前目录里的论文名称，用于决定能否继承会话范围。"""
-        return isinstance(self._retriever, ClauseBranchRetriever) and self._retriever.mentions_paper_name(query)
+    def mentions_paper_name(self, query: str, *, source_only: bool = False) -> bool:
+        """目录名称可阻止误继承。仅判定来源时排除已识别的数据集和被引对象。"""
+        return (isinstance(self._retriever, ClauseBranchRetriever)
+                and self._retriever.mentions_paper_name(query, source_only=source_only))
 
     def search(
         self, query: str, *, retrieve: Callable[[str], list[RetrievedChunk | RerankedRetrievedChunk]] | None = None,
@@ -151,6 +152,26 @@ class EvidenceTools:
             for item in results:
                 self._require_same_snapshot(item.chunk)
         return results
+
+    @property
+    def supports_keyword_search(self) -> bool:
+        """有原生词项索引的快照才向决策端暴露关键词搜索。"""
+        return callable(getattr(self._navigator, "search_lexical", None))
+
+    def keyword_search(self, query: str, *, top_k: int, document_id: str | None = None) -> list[LexicalRetrievedChunk]:
+        """从同版原文召回技术词命中，供 Agent 定位可打开的块。"""
+        search = getattr(self._navigator, "search_lexical", None)
+        if not callable(search):
+            raise ValueError("keyword search unavailable for this snapshot")
+        if document_id is not None:
+            self._navigator.document(document_id)
+        with self.read_session():
+            hits = search(query, top_k, document_id=document_id)
+            for hit in hits:
+                self._require_same_snapshot(hit.chunk)
+                if document_id is not None and hit.chunk.document_id != document_id:
+                    raise EvidenceProvenanceError("keyword hit outside document scope")
+        return hits
 
     def open(
         self,
@@ -195,6 +216,13 @@ class EvidenceTools:
     def document_table(self, document_id: str, number: str) -> tuple[DocumentChunk, ...]:
         """从当前快照回读已选论文的编号表。"""
         return self._navigator.document_table(document_id, number)
+
+    def document_table_caption(self, document_id: str, dataset: str) -> tuple[str, DocumentChunk] | None:
+        """在已选论文中核验具名结果表的原文表题。"""
+        found = self._navigator.document_table_caption(document_id, dataset)
+        if found is not None:
+            self._require_same_snapshot(found[1])
+        return found
 
     def document_page(self, document_id: str, page: int) -> tuple[DocumentChunk, ...]:
         """按物理页回读已绑定文档并校验来源与页码。"""

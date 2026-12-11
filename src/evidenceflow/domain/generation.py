@@ -3,11 +3,14 @@
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 class LLMMessage(BaseModel):
     """A single vendor-neutral text Chat message."""
+
+    # 只用于本地用量分项，不进入模型请求体或消息 JSON Schema。
+    _evidence_tokens: int = PrivateAttr(default=0)
 
     role: Literal["system", "user", "assistant"] = Field(
         description="消息在 Chat 指令层级中的角色。"
@@ -31,6 +34,14 @@ class AnswerStatus(StrEnum):
     INSUFFICIENT_CONTEXT = "insufficient_context"
 
 
+class ClarificationOption(BaseModel):
+    """给用户选择的具体答案，附带区分相近论文或条件的说明。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
+    label: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=240)
+
+
 class GeneratedAnswer(BaseModel):
     """Holds the status parsed by the Generator and the answer body that has not yet passed the Citation Parser."""
 
@@ -38,6 +49,7 @@ class GeneratedAnswer(BaseModel):
 
     answer_text: str = Field(min_length=1, description="LLM 原样返回或空 Context 的确定性答案。")
     clarification_required: bool = Field(default=False, description="程序或生成合同要求用户补充所指对象或实验条件；不代表语义已独立核验。")
+    clarification_options: tuple[ClarificationOption, ...] = ()
     missing_parts: tuple[int, ...] | None = Field(default=None, description="逐项渲染时缺少必填内容的题号，从 1 开始。")
     unverified_parts: tuple[int, ...] = Field(
         default=(), description="已有候选摘录但尚未完成语义核验的题号，从 1 开始；独立于缺证项。",
@@ -83,6 +95,7 @@ class GeneratorOutput(BaseModel):
     clarification_required: bool = Field(
         default=False, strict=True, description="缺证状态下需要用户消除歧义时为真，answer仅提出澄清问题。",
     )
+    evidence_gap: str | None = Field(default=None, min_length=1, max_length=300)
 
     @model_validator(mode="after")
     def validate_clarification(self):
@@ -108,7 +121,7 @@ class BilingualRewriteOutput(GeneratorOutput):
     source_labels: list[str] = Field(description="为两段共同事实提供依据的原文标签。")
 
 
-def generator_output_json_schema(*, bilingual_rewrite: bool = False) -> dict:
+def generator_output_json_schema(*, bilingual_rewrite: bool = False, report_evidence_gap: bool = False) -> dict:
     """Build the JSON Schema sent to the service, taking enum values straight from AnswerStatus so the two cannot drift apart.
 
     Hand-inlined instead of ``model_json_schema()``: the latter emits ``$defs`` references,
@@ -122,6 +135,9 @@ def generator_output_json_schema(*, bilingual_rewrite: bool = False) -> dict:
     }
     if bilingual_rewrite:
         properties.update(english={"type": ["string", "null"]}, source_labels={"type": "array", "items": {"type": "string"}})
+    if report_evidence_gap:
+        # 只在取证循环还能消费反馈的入口询问同一个必要事实缺口。
+        properties["evidence_gap"] = {"type": ["string", "null"], "maxLength": 300}
     return {
         "type": "object",
         "properties": properties,

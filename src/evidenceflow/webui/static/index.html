@@ -7,7 +7,7 @@
   <title>EvidenceFlow · 论文证据工作台</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png">
   <link rel="stylesheet" href="/assets/workspace.css">
-  <script type="module" src="/assets/workspace.js?v=answer-playback"></script>
+  <script type="module" src="/assets/workspace.js?v=tool-usage-row"></script>
 </head>
 <body>
   <header class="masthead">
@@ -125,7 +125,9 @@
             <button type="button" class="corpus-button document-scope" id="clear-document-scope" title="检索整个文档库" hidden>
               <span id="document-scope-label"></span><span class="icon i-close" aria-hidden="true"></span>
             </button>
-            <textarea id="question" name="question" rows="2" placeholder="问一个论文相关的问题…" aria-label="问题" required></textarea>
+            <textarea id="question" name="question" rows="2" placeholder="问一个论文相关的问题…" aria-label="问题"
+                      aria-autocomplete="list" aria-controls="slash-commands" required></textarea>
+            <div id="slash-commands" class="slash-menu" role="listbox" aria-label="工作台指令" hidden></div>
             <div class="composer-models" id="composer-models" hidden>
               <select id="composer-model" aria-label="本轮模型" title="本轮模型"></select>
               <select id="composer-thinking" aria-label="本轮思考强度" title="本轮思考强度"></select>
@@ -145,7 +147,31 @@
           <div class="composer-caption">
             <label id="fresh-search-control"><input id="force-search" type="checkbox" form="composer"> 本轮重新检索</label>
             <span id="composer-status" role="status" hidden></span>
-            <span class="keyboard-hint"><kbd>Enter</kbd> 发送 <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+            <span class="keyboard-hint"><kbd>/</kbd> 指令 <span aria-hidden="true">·</span> <kbd>Enter</kbd> 发送
+              <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+            <div class="context-meter" id="context-meter" hidden>
+              <button type="button" class="context-meter-trigger" id="context-meter-trigger" aria-expanded="false"
+                      aria-controls="context-meter-panel" title="查看上下文用量明细">
+                <span class="context-ring" aria-hidden="true"></span><span id="context-meter-percent"></span>
+              </button>
+              <section class="context-meter-panel" id="context-meter-panel" aria-label="查询规划上下文用量" hidden>
+                <div class="context-meter-heading"><strong>上下文用量</strong><span id="context-meter-total"></span></div>
+                <p class="context-meter-scope">查询规划 · 估算</p>
+                <div class="context-meter-bar" id="context-meter-bar" aria-hidden="true"></div>
+                <h3 class="context-meter-section">输入构成</h3>
+                <dl class="context-meter-details" id="context-meter-details">
+                  <dt id="context-tool-label" title="输入是上一轮送入模型的工具结果与证据，输出是工具决策的用量。">工具调用 · 上一轮</dt>
+                  <dd id="context-tool-usage">—</dd>
+                </dl>
+                <h3 class="context-meter-section">窗口预算</h3>
+                <dl class="context-meter-details" id="context-meter-budget"></dl>
+                <p class="context-meter-note" id="context-meter-note" hidden></p>
+                <h3 class="context-meter-section">证据检索与生成</h3>
+                <dl class="context-meter-details">
+                  <dt>证据上下文上限</dt><dd id="context-evidence-budget"></dd>
+                </dl>
+              </section>
+            </div>
           </div>
         </div>
       </section>
@@ -245,7 +271,7 @@
   <dialog class="thread-dialog" id="thread-dialog" aria-labelledby="dialog-title">
     <form id="dialog-form" method="dialog">
       <h2 id="dialog-title"></h2>
-      <p id="dialog-description" hidden>将删除本地对话及其已保存的会话证据。</p>
+      <p id="dialog-description" hidden></p>
       <label class="dialog-label" id="dialog-label">对话名称<input id="dialog-input" type="text" maxlength="100" aria-label="对话名称"></label>
       <div class="dialog-actions">
         <button class="button secondary" value="dismiss" formnovalidate>取消</button>

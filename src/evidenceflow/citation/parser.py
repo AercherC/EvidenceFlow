@@ -102,6 +102,7 @@ def assemble_rag_answer(
         # "abstained" without guessing from natural language.
         status=generated_answer.status,
         clarification_required=generated_answer.clarification_required,
+        clarification_options=generated_answer.clarification_options,
         answer=generated_answer.answer_text,
         missing_parts=generated_answer.missing_parts,
         unverified_parts=generated_answer.unverified_parts,
